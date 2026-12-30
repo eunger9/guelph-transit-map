@@ -5,7 +5,8 @@ const unzipper = require('unzipper');
 
 let routes = [];
 let trips = [];
-let shapes = [];
+let tripsById = new Map();
+let shapesById = new Map();
 let stops = [];
 let stopTimes = [];
 let serviceSchedule = null;
@@ -84,8 +85,27 @@ async function UpdateArrays()
         }
         return parse(await file.buffer(), { columns: true, bom: true });
     }));
-    serviceSchedule = BuildSchedule(tables[1], tables[4], tables[5], tables[6]);
-    [routes, trips, shapes, stops, stopTimes] = tables;
+    InstallSchedule(...tables);
+}
+
+function InstallSchedule(routeRows, tripRows, shapeRows, stopRows, timeRows, calendar, exceptions)
+{
+    const indexedShapes = new Map();
+    for (const row of shapeRows)
+    {
+        if (!indexedShapes.has(row.shape_id)) indexedShapes.set(row.shape_id, []);
+        indexedShapes.get(row.shape_id).push(row);
+    }
+    for (const [id, rows] of indexedShapes)
+    {
+        rows.sort((a, b) => Number(a.shape_pt_sequence) - Number(b.shape_pt_sequence));
+        indexedShapes.set(id, rows.map(row => [Number(row.shape_pt_lat), Number(row.shape_pt_lon)]));
+    }
+    const indexedTrips = new Map(tripRows.map(trip => [trip.trip_id, trip]));
+    serviceSchedule = BuildSchedule(tripRows, timeRows, calendar, exceptions);
+    tripsById = indexedTrips;
+    shapesById = indexedShapes;
+    [routes, trips, stops, stopTimes] = [routeRows, tripRows, stopRows, timeRows];
 }
 
 function BuildSchedule(tripRows, timeRows, calendar, exceptions)
@@ -244,13 +264,15 @@ function GetVehiclePosition(vehicle)
 {
     const route = routes.find(route => route.route_id === vehicle.trip?.routeId);
     const tripId = vehicle.trip?.tripId ?? null;
+    const trip = tripsById.get(tripId);
     const seconds = Number(vehicle.timestamp);
     return {
         routeShortName: route?.route_short_name ?? '?',
         routeColour: route?.route_color ?? '000000',
         position: vehicle.position,
-        tripHeadsign: trips.find(trip => trip.trip_id === tripId)?.trip_headsign ?? '',
+        tripHeadsign: trip?.trip_headsign ?? '',
         tripId,
+        shapeId: trip?.shape_id || null,
         observedAt: Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null,
         vehicleId: vehicle.vehicle?.id?.trim() || null,
         vehicleLabel: vehicle.vehicle?.label?.trim() || null
@@ -438,6 +460,22 @@ app.get('/bus-trip', async function (req, res)
     }
 });
 
+app.get('/trip-shapes', function (req, res)
+{
+    const ids = typeof req.query.ids === 'string' ? req.query.ids.split(',') : [];
+    if (!ids.length || ids.length > 100 || ids.some(id => !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(id)))
+    {
+        return res.status(400).json({ error: 'Provide 1 to 100 comma-separated shape IDs.' });
+    }
+    if (!serviceSchedule) return res.status(503).json({});
+    const result = Object.create(null);
+    for (const id of ids)
+    {
+        if (shapesById.has(id)) result[id] = shapesById.get(id);
+    }
+    res.json(result);
+});
+
 app.get('/shape-coords-for-route-id', function (req, res)
 {
     let result = [];
@@ -458,9 +496,7 @@ app.get('/shape-coords-for-route-id', function (req, res)
 
     shapeIds.forEach(shapeId =>
     {
-        let shapeCoords = [];
-        shapes.filter(shape => shape.shape_id === shapeId).forEach(shape => shapeCoords.push({ lat: Number(shape.shape_pt_lat), lng: Number(shape.shape_pt_lon) }));
-        result.push(shapeCoords);
+        result.push((shapesById.get(shapeId) ?? []).map(([lat, lng]) => ({ lat, lng })));
     });
 
     res.json(result);
@@ -558,4 +594,4 @@ if (require.main === module)
     RefreshSchedule().then(() => app.listen(8081));
 }
 
-module.exports = { app, GetVehiclePosition, CreateVehicleCache, BuildSchedule, ServiceExpected, ParseVehicleFeed, CurrentPredictions, ParseAlerts };
+module.exports = { app, GetVehiclePosition, CreateVehicleCache, BuildSchedule, ServiceExpected, ParseVehicleFeed, CurrentPredictions, ParseAlerts, InstallSchedule };

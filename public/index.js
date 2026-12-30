@@ -67,15 +67,31 @@ const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/servi
 const busLayer = L.layerGroup().addTo(map);
 const lineLayer = L.layerGroup().addTo(map);
 const stopLayer = L.layerGroup().addTo(map);
+const tripLayer = L.layerGroup().addTo(map);
+const tripPane = map.createPane('followTrip');
+tripPane.style.zIndex = '410';
+tripPane.style.pointerEvents = 'none';
+map.createPane('busStops').style.zIndex = '610';
+map.createPane('selectedStop').style.zIndex = '620';
+const badgePane = map.createPane('routeBadges');
+badgePane.style.zIndex = '630';
+badgePane.style.pointerEvents = 'none';
 const selected = new Set();
 const routes = new Map();
 const stops = new Map();
 const artwork = {}, orientations = new Map();
+const busMarkers = new Map(), shapeCache = new Map();
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+let motionFrame = null, resetMotion = true;
 let buses = [], alerts = [], active, highlight, locationMarker;
 let routeSize = wide.matches ? 'half' : 'peek';
 let showStops = false, feed = null, failed = false;
 let toastTimer, timer, current, detailVersion = 0, iconId = 0;
 let nextPoll = 0, countdownTimer;
+let followTarget, followedShape, followedColor, deselectTimer;
+let cameraBusy = false, followFrame = null;
+let handoverTimer, anonymousSequence = 0;
+const anonymousKeys = new WeakMap();
 
 function node(tag, text, className) {
     const item = document.createElement(tag);
@@ -116,7 +132,21 @@ function routeKey(bus) {
 }
 
 function busKey(bus) {
-    return JSON.stringify([bus.vehicleId, bus.tripId]);
+    // IDs follow a physical vehicle across assignments. Never match a different ID
+    // by fleet label. Without an ID, only an unambiguous public label can persist.
+    if (bus.vehicleId && !buses.some(other => other !== bus && other.vehicleId === bus.vehicleId)) {
+        return 'id:' + bus.vehicleId;
+    }
+    if (!bus.vehicleId && bus.vehicleLabel && !buses.some(other => other !== bus && other.vehicleLabel === bus.vehicleLabel)) {
+        return 'label:' + bus.vehicleLabel;
+    }
+    if (!anonymousKeys.has(bus)) anonymousKeys.set(bus, 'report:' + ++anonymousSequence);
+    return anonymousKeys.get(bus);
+}
+
+function assignmentChanged(previous, bus) {
+    return previous.tripId !== bus.tripId || previous.shapeId !== bus.shapeId ||
+        previous.routeShortName !== bus.routeShortName || previous.tripHeadsign !== bus.tripHeadsign;
 }
 
 function electric(bus) {
@@ -124,9 +154,8 @@ function electric(bus) {
     return /^\d+E$/i.test(label) || (/^\d+$/.test(label) && Number(label) >= 285 && Number(label) <= 303);
 }
 
-function busIcon(bus, size) {
+function busView(bus, angle) {
     const label = String(bus.routeShortName) === '99' && /^99 Direct\b/i.test(bus.tripHeadsign) ? '99D' : routeKey(bus);
-    const angle = bus.position.bearing;
     const known = Number.isFinite(angle) && angle >= 0 && angle <= 360;
     const key = busKey(bus);
     const previous = orientations.get(key);
@@ -135,11 +164,16 @@ function busIcon(bus, size) {
         (known && Math.abs(Math.cos(radians)) > 0.01 ? Math.cos(radians) > 0 : previous?.north ?? false));
     const east = known && Math.abs(Math.sin(radians)) > 0.15 ? Math.sin(radians) > 0 : previous?.east ?? !north;
     orientations.set(key, {north, east});
+    return {label, north, east, known, angle, key};
+}
+
+function busIcon(bus, size, view = busView(bus, bus.position.bearing)) {
+    const {label, north, east, known, angle, key} = view;
     const svg = artwork[(electric(bus) ? '' : 'Standard') + (north ? 'Rear' : 'Front')].cloneNode(true);
     if (north === east) svg.querySelector('#bus-body').setAttribute('transform', 'translate(120 0) scale(-1 1)');
     const arrow = svg.querySelector('#heading');
     if (known) arrow.setAttribute('transform', 'rotate(' + angle + ' 60 60)');
-    else arrow.remove();
+    else arrow.setAttribute('visibility', 'hidden');
     const text = svg.querySelector('#route text');
     text.textContent = label;
     text.setAttribute('font-family', 'Nunito, sans-serif');
@@ -162,18 +196,255 @@ function busIcon(bus, size) {
     });
 }
 
-function renderBuses() {
-    if (Object.keys(artwork).length !== 4) return;
-    busLayer.clearLayers();
-    const size = map.getZoom() >= 16 ? 76 : map.getZoom() >= 14 ? 66 : 54;
-    for (const bus of buses) {
-        if (selected.size && !selected.has(routeKey(bus))) continue;
-        const position = L.latLng(bus.position.latitude, bus.position.longitude);
-        const title = bus.tripHeadsign + (bus.vehicleLabel ? ' · Bus ' + bus.vehicleLabel : '');
-        const marker = L.marker(position, {title, icon: busIcon(bus, size), autoPanOnFocus: false})
-            .on('click', () => openDetail({bus: busKey(bus)})).addTo(busLayer);
-        marker.getElement().setAttribute('aria-label', title);
+function preloadShapes(vehicles) {
+    const now = performance.now();
+    const ids = [...new Set(vehicles.map(bus => bus.shapeId).filter(id =>
+        id && (shapeCache.get(id)?.expires ?? 0) <= now))];
+    for (let start = 0; start < ids.length; start += 100) {
+        const batch = ids.slice(start, start + 100);
+        for (const id of batch) shapeCache.set(id, {expires: Infinity});
+        request('trip-shapes', {ids: batch.join(',')}).catch(() => null).then(data => {
+            for (const id of batch) {
+                const route = RouteMotion.prepare(data?.[id]);
+                shapeCache.set(id, {route, expires: performance.now() + (route ? 3600000 : 30000)});
+            }
+            updateTripLine();
+        });
     }
+}
+
+function updateTripLine() {
+    const bus = busMarkers.get(active?.bus)?.bus;
+    const route = bus?.tripId ? shapeCache.get(bus.shapeId)?.route : null;
+    const color = bus && (/^[a-f\d]{6}$/i.test(bus.routeColour) ? '#' + bus.routeColour :
+        routes.get(routeKey(bus))?.color || '#0078e6');
+    if (route === followedShape && color === followedColor) return;
+    tripLayer.clearLayers();
+    followedShape = route;
+    followedColor = color;
+    if (!route) return;
+    const style = {pane: 'followTrip', interactive: false, opacity: 1, smoothFactor: 0};
+    L.polyline(route.points, {...style, color: 'white', weight: 9}).addTo(tripLayer);
+    L.polyline(route.points, {...style, color, weight: 5}).addTo(tripLayer);
+}
+
+function centerFollowedBus() {
+    if (!active?.bus || cameraBusy || document.hidden) return;
+    const entry = busMarkers.get(active.bus);
+    if (!entry) return;
+    if (!followTarget) {
+        const bounds = $('map').getBoundingClientRect();
+        const sheet = $('sheet').getBoundingClientRect();
+        const header = document.querySelector('header').getBoundingClientRect();
+        followTarget = wide.matches ?
+            L.point((sheet.right + bounds.right) / 2 - bounds.left, bounds.height / 2).round() :
+            L.point(bounds.width / 2, (header.bottom + sheet.top) / 2 - bounds.top).round();
+    }
+    // Follow the interpolated marker, never the future endpoint or route bounds.
+    const offset = map.latLngToContainerPoint(entry.marker.getLatLng()).subtract(followTarget).round();
+    if (offset.x || offset.y) map.panBy(offset, {animate: false, noMoveStart: true});
+}
+
+function scheduleFollow() {
+    if (!active?.bus || followFrame !== null) return;
+    followFrame = requestAnimationFrame(() => {
+        followFrame = null;
+        centerFollowedBus();
+    });
+}
+
+function resetFollow() {
+    clearTimeout(deselectTimer);
+    clearTimeout(handoverTimer);
+    handoverTimer = null;
+    if (followFrame !== null) cancelAnimationFrame(followFrame);
+    followFrame = null;
+    followTarget = null;
+}
+
+function showHandover(message) {
+    detailVersion++;
+    $('title').textContent = active.vehicleLabel ? 'Bus ' + active.vehicleLabel : 'Selected bus';
+    $('fleet').textContent = '';
+    $('age').textContent = '';
+    $('body').textContent = message;
+    $('body').scrollTop = 0;
+}
+
+function waitForBus() {
+    if (handoverTimer != null) return;
+    const selection = active;
+    showHandover('Waiting for the next vehicle report…');
+    handoverTimer = setTimeout(() => {
+        if (active !== selection || busMarkers.has(selection.bus)) return;
+        closeDetail();
+        notify('This bus is no longer reporting.');
+    }, 90000);
+}
+
+function updateBadge(entry, size) {
+    if (!showStops) {
+        entry.badge?.remove();
+        entry.badge = null;
+        return;
+    }
+    // Move the actual badge, not a copy, into the pane above the stop dots.
+    const source = entry.marker.getElement().querySelector('svg');
+    const svg = source.cloneNode(false);
+    const group = source.querySelector('[id$="-route"]');
+    group.setAttribute('transform', 'translate(0 -18)');
+    svg.append(group);
+    const icon = L.divIcon({
+        html: svg, className: 'route-badge', iconSize: [size, size], iconAnchor: [size / 2, size / 2]
+    });
+    if (entry.badge) entry.badge.setIcon(icon);
+    else {
+        entry.badge = L.marker(entry.marker.getLatLng(), {
+            pane: 'routeBadges', icon, interactive: false, keyboard: false, autoPanOnFocus: false
+        }).addTo(map);
+    }
+    const element = entry.badge.getElement();
+    element.setAttribute('aria-hidden', 'true');
+    element.style.translate = entry.marker.getElement().style.translate;
+}
+
+function refreshIcon(entry, angle) {
+    const {bus, marker} = entry;
+    const size = map.getZoom() >= 16 ? 76 : map.getZoom() >= 14 ? 66 : 54;
+    const view = busView(bus, angle);
+    const signature = [view.label, view.north, view.east, electric(bus), size, showStops].join(':');
+    if (signature !== entry.signature) {
+        const icon = busIcon(bus, size, view);
+        if (marker) marker.setIcon(icon);
+        else {
+            entry.marker = L.marker(RouteMotion.gps(bus), {icon, autoPanOnFocus: false})
+                .on('click', () => openDetail({bus: view.key})).addTo(busLayer);
+        }
+        entry.signature = signature;
+        entry.arrow = entry.marker.getElement().querySelector('[id$="-heading"]');
+        updateBadge(entry, size);
+    }
+    const element = entry.marker.getElement();
+    element.classList.toggle('selected', active?.bus === view.key);
+    const priority = active?.bus === view.key ? 5000 : 0;
+    if (entry.marker.options.zIndexOffset !== priority) entry.marker.setZIndexOffset(priority);
+    if (entry.badge && entry.badge.options.zIndexOffset !== priority) entry.badge.setZIndexOffset(priority);
+    const title = bus.tripHeadsign + (bus.vehicleLabel ? ' · Bus ' + bus.vehicleLabel : '');
+    element.title = title;
+    element.setAttribute('aria-label', title);
+    entry.angle = angle;
+    entry.arrow.setAttribute('visibility', view.known ? 'visible' : 'hidden');
+    if (view.known) entry.arrow.setAttribute('transform', 'rotate(' + angle + ' 60 60)');
+}
+
+function placeBus(entry, point, translate = '') {
+    entry.marker.setLatLng(point);
+    entry.marker.getElement().style.translate = translate;
+    if (entry.badge) {
+        entry.badge.setLatLng(point);
+        entry.badge.getElement().style.translate = translate;
+    }
+    if (busMarkers.get(active?.bus) === entry) centerFollowedBus();
+}
+
+function finishMotion(entry) {
+    entry.motion = null;
+    placeBus(entry, RouteMotion.gps(entry.bus));
+    refreshIcon(entry, entry.bus.position.bearing);
+}
+
+function stopMotions() {
+    if (motionFrame !== null) cancelAnimationFrame(motionFrame);
+    motionFrame = null;
+    for (const entry of busMarkers.values()) if (entry.motion) finishMotion(entry);
+}
+
+function animateBuses(now) {
+    motionFrame = null;
+    let moving = false;
+    for (const entry of busMarkers.values()) {
+        if (!entry.motion) continue;
+        const frame = RouteMotion.frameAt(entry.motion, now);
+        if (frame.done) {
+            finishMotion(entry);
+            continue;
+        }
+        if (entry.angle !== frame.angle) refreshIcon(entry, frame.angle);
+        // Leaflet rounds projected positions to CSS pixels. Preserve just the fractional
+        // remainder while moving so slow buses glide even at city-wide zoom levels.
+        const pixel = map.project(frame.point);
+        placeBus(entry, frame.point, (pixel.x - Math.round(pixel.x)) + 'px ' + (pixel.y - Math.round(pixel.y)) + 'px');
+        moving = true;
+    }
+    if (moving) motionFrame = requestAnimationFrame(animateBuses);
+}
+
+reducedMotion.addEventListener('change', () => {
+    if (reducedMotion.matches) stopMotions();
+});
+
+function renderBuses({changed = false, animate = false} = {}) {
+    if (Object.keys(artwork).length !== 4) return;
+    const visible = new Set();
+    const now = performance.now();
+    const serverTime = feed && FeedHealth.now(feed, now);
+    for (const bus of buses) {
+        const key = busKey(bus);
+        // Keep just the followed bus visible when it switches to an unselected route.
+        // Closing the card restores the original filters without modifying them.
+        if (key !== active?.bus && selected.size && !selected.has(routeKey(bus))) continue;
+        visible.add(key);
+        if (key === active?.bus) {
+            clearTimeout(handoverTimer);
+            handoverTimer = null;
+            active.vehicleId = key.startsWith('id:') ? bus.vehicleId : null;
+            active.vehicleLabel = bus.vehicleLabel || active.vehicleLabel;
+        }
+        const entry = busMarkers.get(key);
+        if (!entry) {
+            const item = {bus};
+            refreshIcon(item, bus.position.bearing);
+            busMarkers.set(key, item);
+            continue;
+        }
+        if (!changed) {
+            refreshIcon(entry, entry.angle);
+            continue;
+        }
+        const previous = entry.bus;
+        entry.bus = bus;
+        const reassigned = assignmentChanged(previous, bus);
+        if (reassigned && key === active?.bus) {
+            // Invalidate the previous predictions before starting the next lookup.
+            detailVersion++;
+            $('body').textContent = 'Loading next stops…';
+            $('body').scrollTop = 0;
+        }
+        const canMove = animate && !reassigned && !reducedMotion.matches && !document.hidden &&
+            (FeedHealth.age(bus.observedAt, serverTime) ?? Infinity) <= 60;
+        entry.motion = canMove ? RouteMotion.advance(entry.motion, shapeCache.get(bus.shapeId)?.route,
+            previous, bus, serverTime, now) : null;
+        if (!entry.motion) finishMotion(entry);
+        else if (motionFrame === null) motionFrame = requestAnimationFrame(animateBuses);
+    }
+    for (const [key, entry] of busMarkers) {
+        if (!visible.has(key)) {
+            entry.badge?.remove();
+            busLayer.removeLayer(entry.marker);
+            busMarkers.delete(key);
+            orientations.delete(key);
+        }
+    }
+    if (active?.bus && !busMarkers.has(active.bus)) {
+        if (!active.vehicleId) {
+            closeDetail();
+            notify('This bus can no longer be identified.');
+            return;
+        }
+        waitForBus();
+    }
+    updateTripLine();
+    scheduleFollow();
     updateCount();
 }
 
@@ -205,6 +476,7 @@ function displayAge() {
         if (active?.bus) loadDetail();
     }
     const error = status === 'Possible data error';
+    if (error && motionFrame !== null) stopMotions();
     $('freshness').classList.toggle('live', status === 'Live');
     $('freshness').classList.toggle('error', error);
     $('freshness').title = error ? 'Bus positions may be delayed or wrong. Tap to retry.' : 'Refresh bus positions';
@@ -213,7 +485,7 @@ function displayAge() {
     const countdown = 'Next update in ' + secondsLeft + (secondsLeft === 1 ? ' second' : ' seconds');
     $('freshness').textContent = status + ' · ' + countdown;
     if (active?.bus) {
-        const bus = buses.find(b => busKey(b) === active.bus);
+        const bus = busMarkers.get(active.bus)?.bus;
         if (!bus) return;
         const seconds = FeedHealth.age(bus.observedAt, FeedHealth.now(feed, now));
         $('age').textContent = (error ? 'Possible data error · ' : '') +
@@ -236,12 +508,19 @@ async function refresh() {
     clearTimeout(timer);
     nextPoll = performance.now() + 5000;
     const controller = current = new AbortController();
+    let animate = false;
     tickCountdown();
     try {
         const data = await request('bus-positions', {health: 1}, controller.signal);
         if (current !== controller) return;
-        feed = FeedHealth.read(data, performance.now(), feed);
-        buses = FeedHealth.status(feed, false, performance.now()) === 'No scheduled service' ? [] : feed.positions;
+        const now = performance.now();
+        const wasLive = !resetMotion && FeedHealth.status(feed, failed, now) === 'Live';
+        feed = FeedHealth.read(data, now, feed);
+        const status = FeedHealth.status(feed, false, now);
+        buses = status === 'No scheduled service' ? [] : feed.positions;
+        animate = wasLive && status === 'Live';
+        resetMotion = false;
+        preloadShapes(buses);
         failed = false;
     } catch {
         if (current !== controller) return;
@@ -250,7 +529,7 @@ async function refresh() {
         if (current === controller) {
             current = null;
             timer = setTimeout(refresh, Math.max(0, nextPoll - performance.now()));
-            renderBuses();
+            renderBuses({changed: true, animate});
             tickCountdown();
             if (active?.bus || active?.stop) loadDetail();
         }
@@ -258,6 +537,8 @@ async function refresh() {
 }
 
 function suspend() {
+    resetMotion = true;
+    stopMotions();
     clearTimeout(timer);
     clearTimeout(countdownTimer);
     current?.abort();
@@ -293,7 +574,8 @@ function renderLines() {
         for (const stop of stops.values()) {
             if (selected.size && !visible.has(stop.stopId)) continue;
             L.circleMarker([stop.stopLat, stop.stopLon], {
-                radius: 6, weight: 2, color: '#194068', fillColor: 'white', fillOpacity: 1
+                pane: 'busStops', className: 'stop-dot', bubblingMouseEvents: false,
+                radius: 6, weight: 2, color: 'white', fillColor: '#0078e6', fillOpacity: 1
             }).on('click', () => openDetail({stop})).addTo(stopLayer);
         }
     }
@@ -474,6 +756,7 @@ grip.onpointercancel = () => {
 };
 
 function closeDetail() {
+    resetFollow();
     detailVersion++;
     active = null;
     highlight?.remove();
@@ -483,16 +766,24 @@ function closeDetail() {
     renderBuses();
 }
 
+function updateStopHighlight() {
+    highlight?.remove();
+    if (active?.stop) {
+        highlight = L.circleMarker([active.stop.stopLat, active.stop.stopLon], {
+            pane: showStops ? 'selectedStop' : 'overlayPane', interactive: false,
+            className: showStops ? 'stop-dot' : '',
+            color: 'white', weight: showStops ? 2 : 4, radius: 10,
+            fillColor: showStops ? '#0078e6' : '#0061d5', fillOpacity: 1
+        }).addTo(map);
+    }
+}
+
 function openDetail(selection) {
+    resetFollow();
     closeSearch();
     $('options').hidden = true;
     active = selection;
-    highlight?.remove();
-    if (active.stop) {
-        highlight = L.circleMarker([active.stop.stopLat, active.stop.stopLon], {
-            color: 'white', weight: 4, radius: 10, fillColor: '#0061d5', fillOpacity: 1
-        }).addTo(map);
-    }
+    updateStopHighlight();
     $('detail').hidden = false;
     $('heading').hidden = $('routes').hidden = true;
     $('body').textContent = 'Loading…';
@@ -522,13 +813,18 @@ async function loadDetail() {
         return;
     }
     const stop = active.stop;
-    const bus = active.bus && buses.find(item => busKey(item) === active.bus);
+    const bus = busMarkers.get(active.bus)?.bus;
     if (!stop && !bus) {
-        $('age').textContent = '';
-        body.textContent = 'This bus is no longer reporting on this trip.';
+        waitForBus();
         return;
     }
-    title.textContent = stop ? stop.stopName : bus.tripHeadsign || 'Route ' + bus.routeShortName;
+    if (bus && !bus.tripId) {
+        showHandover('Waiting for the next trip assignment…');
+        displayAge();
+        return;
+    }
+    title.textContent = stop ? stop.stopName : bus.tripHeadsign ||
+        (bus.routeShortName && bus.routeShortName !== '?' ? 'Route ' + bus.routeShortName : 'Waiting for route information…');
     $('fleet').textContent = stop ? 'Stop #' + stop.stopId :
         bus.vehicleLabel ? 'Bus ' + bus.vehicleLabel + (electric(bus) ? ' · Electric' : '') : '';
     displayAge();
@@ -577,6 +873,8 @@ $('stops').onclick = () => {
     showStops = !showStops;
     $('stops').setAttribute('aria-pressed', showStops);
     renderLines();
+    updateStopHighlight();
+    renderBuses();
 };
 $('reset').onclick = () => {
     closeDetail();
@@ -592,6 +890,7 @@ $('locate').onclick = () => {
     const denied = () => notify('Location unavailable. Check your browser permissions.');
     if (!navigator.geolocation) return denied();
     navigator.geolocation.getCurrentPosition(({coords}) => {
+        if (active?.bus) closeDetail();
         const point = [coords.latitude, coords.longitude];
         locationMarker?.remove();
         locationMarker = L.circleMarker(point, {
@@ -603,7 +902,20 @@ $('locate').onclick = () => {
 map.on('click', () => {
     closeSearch();
     $('options').hidden = true;
-    if (active) closeDetail();
+    if (!active?.bus) {
+        if (active) closeDetail();
+        return;
+    }
+    // Wait for a possible second tap before treating the first as deselection.
+    clearTimeout(deselectTimer);
+    if (!cameraBusy) deselectTimer = setTimeout(closeDetail, 350);
+});
+map.on('dblclick zoomstart', () => clearTimeout(deselectTimer));
+map.on('movestart zoomstart', () => { cameraBusy = true; });
+map.on('moveend', () => {
+    if (!cameraBusy) return;
+    cameraBusy = false;
+    scheduleFollow();
 });
 document.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
@@ -616,7 +928,12 @@ document.addEventListener('keydown', event => {
     else setSize('peek');
 });
 map.on('zoomend', renderBuses);
-new ResizeObserver(() => map.invalidateSize({pan: false})).observe($('map'));
+const layoutObserver = new ResizeObserver(entries => {
+    if (entries.some(entry => entry.target === $('map'))) map.invalidateSize({pan: false});
+    followTarget = null;
+    scheduleFollow();
+});
+for (const element of [$('map'), $('sheet'), document.querySelector('header')]) layoutObserver.observe(element);
 
 async function InitializeMap() {
     setSize(routeSize);

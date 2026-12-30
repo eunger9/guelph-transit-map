@@ -1,33 +1,80 @@
-<html>
-    <head>
-        <title>Guelph Transit Map</title>
-
-        <meta name="description" content="A simple web app to view live bus locations, along with routes and stops for the Guelph Transit Commission.">
-        <meta name="keywords" content="Guelph, transit, bus, live, map, routes, location, stops, positions, buses, alerts">
-
-        <link rel="icon" type="image/x-icon" href="favicon.ico">
-
-        <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.css" integrity="sha384-uTttxo/aOKbdE5RlD/SPzSDoDmNvGlUYPjONi2MN/b7c9HPSvW07OIuyP7uL6jxK" crossorigin="anonymous">
-        <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous">
-        <link rel="stylesheet" type="text/css" href="style.css" />
-        
-        <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
-        <script src="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.js" integrity="sha384-5+cfbwT0iiub6VsQAdn6yz16nr6sDiQoHx6tm4O8OVYXHYOxcffFmCJBL0dgdvGp" crossorigin="anonymous"></script>
-        <script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js" integrity="sha384-tXYNKOHx4T02jMP7YYCtBxPIv1B5gaA5mcVPBzqMp6d7VzWzxJgI2aWF/nJLrQdS" crossorigin="anonymous"></script>
-        <script src="https://unpkg.com/leaflet-polylinedecorator@1.6.0/dist/leaflet.polylineDecorator.js" integrity="sha384-FhPn/2P/fJGhQLeNWDn9B/2Gml2bPOrKJwFqJXgR3xOPYxWg5mYQ5XZdhUSugZT0" crossorigin="anonymous"></script>
-        <script src="index.js"></script>
-
-        <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500&display=swap" rel="stylesheet">
-
-        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
-        
-        <script src="/header/index.js" defer></script>
-    </head>
-    
-    <body>
-        <div id="header"></div>
-        <main id="main-content">
-            <div id="map"></div>
-        </main>
-    </body>
+<!doctype html>
+<html lang="en-CA">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>Guelph Transit Map</title>
+    <link rel="icon" href="favicon.ico">
+    <link rel="preload" as="font" type="font/woff2" href="fonts/nunito-latin-900-normal.woff2" crossorigin>
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.css" integrity="sha384-uTttxo/aOKbdE5RlD/SPzSDoDmNvGlUYPjONi2MN/b7c9HPSvW07OIuyP7uL6jxK" crossorigin="anonymous">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous">
+    <link rel="stylesheet" href="style.css?v=20261230-0936">
+    <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
+    <script defer src="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.js" integrity="sha384-5+cfbwT0iiub6VsQAdn6yz16nr6sDiQoHx6tm4O8OVYXHYOxcffFmCJBL0dgdvGp" crossorigin="anonymous"></script>
+    <script defer src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js" integrity="sha384-tXYNKOHx4T02jMP7YYCtBxPIv1B5gaA5mcVPBzqMp6d7VzWzxJgI2aWF/nJLrQdS" crossorigin="anonymous"></script>
+    <script defer src="feed-health.js?v=20261230-0936"></script>
+    <script defer src="index.js?v=20261230-0936"></script>
+</head>
+<body>
+<main>
+    <div id="map" aria-label="Guelph Transit map"></div>
+    <header>
+        <button id="openSearch" aria-label="Search stops or routes" title="Search stops or routes" aria-controls="searchBar" aria-expanded="false">
+            <svg aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+        </button>
+        <form id="searchBar" role="search" hidden>
+            <input id="search" type="search" autocomplete="off" placeholder="Search stops or routes" aria-label="Search stops or routes">
+            <button id="closeSearch" title="Close search" type="button" aria-label="Close search">
+                <svg aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
+            </button>
+        </form>
+        <button id="alerts" title="Service alerts" type="button" aria-label="Service alerts">
+            <svg aria-hidden="true"><path d="M5 9a7 7 0 0 1 14 0c0 7 2 6 2 8H3c0-2 2-1 2-8M10 21q2 2 4 0"/></svg>
+        </button>
+        <div id="results" hidden></div>
+        <button id="freshness" title="Refresh bus positions">Checking positions…</button>
+    </header>
+    <div id="controls">
+        <button id="layers" aria-label="Map layers" title="Map layers"><svg aria-hidden="true"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg></button>
+        <button id="locate" aria-label="My location" title="My location"><svg aria-hidden="true"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="3" fill="currentColor"/><path d="M12 1v3M1 12h3M20 12h3M12 20v3"/></svg></button>
+        <div id="zoom">
+            <button id="plus" title="Zoom in" aria-label="Zoom in"><svg aria-hidden="true"><path d="M4 12h16M12 4v16"/></svg></button>
+            <button id="minus" title="Zoom out" aria-label="Zoom out"><svg aria-hidden="true"><path d="M4 12h16"/></svg></button>
+        </div>
+    </div>
+    <aside id="options" hidden>
+        <h2>Map layers</h2>
+        <button id="satellite" aria-pressed="false">Satellite imagery</button>
+        <button id="stops" aria-pressed="false">Bus stops</button>
+        <button id="reset">Reset view</button>
+        <button id="about">About Guelph Transit Map</button>
+    </aside>
+    <section id="sheet" data-size="peek" aria-label="Routes and details">
+        <div id="grip" aria-hidden="true"></div>
+        <div id="heading">
+            <button id="toggle" aria-controls="routes" aria-expanded="false">
+                <span><b>Routes</b><small id="count">Guelph Transit</small></span>
+                <svg aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
+            </button>
+            <button id="clear" hidden>Clear</button>
+            <button id="expand" aria-label="Expand routes" title="Expand routes"><svg aria-hidden="true"><path d="m6 11 6-6 6 6M6 18l6-6 6 6"/></svg></button>
+        </div>
+        <div id="routes">Loading routes…</div>
+        <div id="detail" hidden>
+            <div id="detailHeader">
+                <div><h1 id="title"></h1><strong id="fleet"></strong><small id="age"></small></div>
+                <button id="close" title="Close details" aria-label="Close details"><svg aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
+            </div>
+            <div id="body"></div>
+        </div>
+    </section>
+    <div id="toast" role="status" hidden></div>
+    <template id="credits">
+        <p><a href="https://github.com/BenFort/guelph-transit-map">Guelph Transit Map</a> is an open source hobby project developed primarily by Ben Fortin and Michael. It is not affiliated with the City of Guelph.</p>
+        <p>Contributor: <a href="https://www.northdesigns.ca/?utm_source=gtmap">Eric Unger</a>. <a href="https://github.com/eunger9/guelph-transit-map">View this version on GitHub</a>.</p>
+        <p>Data from <a href="https://explore.guelph.ca/pages/transit-gtfs-data">Guelph’s Open Data Portal</a>.</p>
+        <p><a href="mailto:support@guelph-transit-map.ca">Contact the original project</a> · <a href="https://ko-fi.com/mrusse">Donate</a></p>
+    </template>
+</main>
+</body>
 </html>

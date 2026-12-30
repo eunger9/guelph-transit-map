@@ -1,306 +1,42 @@
-const CSS_CLASS_SELECTED = 'selected';
-const CSS_CLASS_ROUNDCORNERS = 'rcorners';
-const CSS_CLASS_BUTTONDIV = 'buttonDiv';
-const CSS_CLASS_ALERTSDIV = 'alertsDiv';
-const CSS_CLASS_BUTTON = 'button';
-const CSS_CLASS_TOGGLE_BUTTON = 'toggleButton';
-const CSS_CLASS_TOGGLE_BUTTON_ACTIVE = 'toggleButtonActive';
-const CSS_CLASS_MAP_CONTROL_BUTTON = 'mapControlButton';
-const CSS_CLASS_CURRENT_LOCATION_BUTTON_IMAGE = 'currentLocationButtonImage';
-const CSS_CLASS_ALERTS_CLOSE_BUTTON = 'alertsCloseButton';
-const CSS_CLASS_MAP_TYPE_CONTROL = 'mapTypeControl';
-const CSS_CLASS_MAP_TYPE_BUTTON_ACTIVE = 'mapTypeButtonActive';
-const CSS_CLASS_ARRIVAL_ROW = 'arrivalRow';
-const CSS_CLASS_ARRIVAL_TIME = 'arrivalTime';
-const CSS_CLASS_BUS_STATUS = 'busStatus';
-const CSS_CLASS_BUS_STATUS_LATE = 'busStatusLate';
-const CSS_CLASS_NEXT_STOPS_HEADING = 'nextStopsHeading';
-const CSS_CLASS_INFO_CARD = 'infoCard';
-const CSS_CLASS_INFO_CARD_HEADER = 'infoCardHeader';
-const CSS_CLASS_INFO_CARD_TITLE = 'infoCardTitle';
-const CSS_CLASS_INFO_CARD_CLOSE_BUTTON = 'infoCardCloseButton';
-const CSS_CLASS_SIDE_PANEL = 'sidePanel';
-const CSS_CLASS_STOP_SEARCH = 'stopSearch';
-const CSS_CLASS_STOP_SEARCH_INPUT = 'stopSearchInput';
-const CSS_CLASS_STOP_SEARCH_RESULT = 'stopSearchResult';
-const CSS_CLASS_STOP_SEARCH_RESULT_ROUTES = 'stopSearchResultRoutes';
-const CSS_CLASS_STOP_SEARCH_EMPTY = 'stopSearchEmpty';
-const CSS_CLASS_SELECTED_STOP = 'selectedStop';
-const CSS_CLASS_MOBILE = 'mobile';
-const UPDATE_INTERVAL_SEC = 31;
-const MAX_STOP_SEARCH_RESULTS = 8;
-const SIDE_PANEL_GAP = 10;
+'use strict';
+
+const $ = id => document.getElementById(id);
+const wide = matchMedia('(min-width:760px), (orientation:landscape) and (min-width:540px)');
+const initial = () => wide.matches ? [43.5454, -80.2497] : [43.5451, -80.2466];
+const map = L.map('map', {zoomControl: false, doubleClickZoom: true, minZoom: 10, maxZoom: 19})
+    .setView(initial(), 15);
+map.attributionControl.setPrefix(false);
 const SHOWN_POI_CLASSES = ['park', 'school', 'college', 'hospital'];
 const SHOWN_TRANSIT_CLASSES = ['airport', 'rail'];
-
-let map;
-let showStops = false;
-let showLocation = false;
-let locationMarker;
-let busPositionMarkers = [];
-let displayedRoutes = [];
-let displayedStops = [];
-let busPositions = [];
-let allStops = new Map();
-let infoCardRefresh = null;
-// A stop marker that exists only for the card: a searched stop, or a selected stop whose route stops were hidden
-let standaloneStopMarker = null;
-let selectedStopMarker = null;
-
-let loading = true;
-let secCount = UPDATE_INTERVAL_SEC;
-let showControls = true;
-
-let iconSize = 60;
-let stopIconSize = [26, 36];
-
-async function InitializeMap()
-{
-    map = L.map('map',
-    {
-        zoom: 13,
-        center: { lat: 43.538832, lng: -80.245294 },
-        zoomControl: false
-    });
-
-    map.attributionControl.setPrefix(false);
-
-    let streetLayer = L.maplibreGL(
-    {
+const topo = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom: 19, attribution: 'Tiles © <a href="https://www.arcgis.com/home/item.html?id=30e5fe3149c34df1ba922e6f5bbf808f">Esri</a>, HERE, Garmin, NRCan, OpenStreetMap contributors'
+});
+let streets = topo;
+if (window.maplibregl && L.maplibreGL && document.createElement('canvas').getContext('webgl2')) {
+    const bright = L.maplibreGL({
         style: 'https://tiles.openfreemap.org/styles/bright',
         attribution: '<a href="https://openfreemap.org">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
     });
-
-    // The MapLibre map is rebuilt each time this layer is added, so the filters are reapplied here
-    streetLayer.on('add', () => AdjustMapLabels(streetLayer.getMaplibreMap()));
-    streetLayer.addTo(map);
-
-    let satelliteLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-    {
-        maxZoom: 19,
-        attribution: 'Tiles &copy; Esri, Maxar, Earthstar Geographics'
-    });
-
-    AddMapControl(CreateMapTypeControl(streetLayer, satelliteLayer), 'topright');
-
-    if (!isMobile())
-    {
-        map.on('click', MapClick);
-    }
-
-    let siteControlsDiv = document.createElement('div');
-    siteControlsDiv.id = 'siteControlsDiv';
-    siteControlsDiv.classList.add(CSS_CLASS_ROUNDCORNERS);
-
-    let titleHeading = document.createElement('h1');
-    titleHeading.innerText =  'Guelph Transit Map';
-    siteControlsDiv.appendChild(titleHeading);
-    
-    siteControlsDiv.appendChild(document.createElement('br'));
-    
-    let countdownHeading = document.createElement('h3');
-    countdownHeading.id = 'countdownHeading';
-    countdownHeading.textContent = 'Loading...';
-    siteControlsDiv.appendChild(countdownHeading);
-    
-    siteControlsDiv.appendChild(document.createElement('hr'));
-
-    let toggleStopsButton = document.createElement('button');
-    toggleStopsButton.id = 'toggleStopsButton'
-    toggleStopsButton.textContent = 'Show/Hide Bus Stops'
-    toggleStopsButton.classList.add(CSS_CLASS_TOGGLE_BUTTON);
-    toggleStopsButton.addEventListener('click', ToggleStops);
-    siteControlsDiv.appendChild(toggleStopsButton);
-    
-    let toggleAlertsButton = document.createElement('button');
-    toggleAlertsButton.id = 'toggleAlertsButton';
-    toggleAlertsButton.textContent = 'View Alerts';
-    toggleAlertsButton.classList.add(CSS_CLASS_TOGGLE_BUTTON);
-    toggleAlertsButton.addEventListener('click', ToggleAlerts);
-    siteControlsDiv.appendChild(toggleAlertsButton);
-
-    let aboutButton = document.createElement('button');
-    aboutButton.id = 'aboutButton';
-    aboutButton.textContent = 'About';
-    aboutButton.classList.add(CSS_CLASS_TOGGLE_BUTTON);
-    aboutButton.addEventListener('click', function() { document.getElementById('aboutDialog').showModal(); });
-    siteControlsDiv.appendChild(aboutButton);
-
-    // About dialog
-    let aboutDialog = document.createElement('dialog');
-    aboutDialog.id = 'aboutDialog';
-    aboutDialog.classList.add('aboutDialog');
-    
-    aboutDialog.innerHTML = `
-        <h3 class="aboutDialogTitle">About</h3>
-        <p class="aboutDialogBody">Guelph Transit Map is an open source hobby project developed primarily by Ben Fortin and Michael. We can be reached at <a href="mailto:support@guelph-transit-map.ca">support@guelph-transit-map.ca</a></p>
-        <p class="aboutDialogBody">We aren't associated in any official capacity with the City of Guelph. The site was developed using data obtained through <a href="https://explore.guelph.ca/pages/transit-gtfs-data">Guelph's Open Data Portal</a>.</p>
-        <p class="aboutDialogBody">Check out the <a href="https://github.com/BenFort/guelph-transit-map">GitHub repository</a></p>
-        <p class="aboutDialogBody"><a href="https://ko-fi.com/mrusse">Donate to support the project</a></p>
-        <div class="aboutDialogFooter">
-            <button id="aboutDialogClose" class="toggleButton">Close</button>
-        </div>`;
-    document.body.appendChild(aboutDialog);
-    document.getElementById('aboutDialogClose').addEventListener('click', function() { document.getElementById('aboutDialog').close(); });
-
-    let sidePanelDiv = document.createElement('div');
-    sidePanelDiv.id = 'sidePanel';
-    sidePanelDiv.classList.add(CSS_CLASS_SIDE_PANEL);
-    sidePanelDiv.append(siteControlsDiv, CreateStopSearch(), CreateInfoCard());
-
-    AddMapControl(sidePanelDiv, 'topleft');
-
-    let fullscreenControlDiv = document.createElement('div');
-    fullscreenControlDiv.id = 'fullscreenControl';
-
-    let fullscreenButton = document.createElement('button');
-    fullscreenButton.title = 'Toggle fullscreen view';
-    fullscreenButton.classList.add(CSS_CLASS_MAP_CONTROL_BUTTON);
-    fullscreenButton.innerHTML = '<svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="#666" stroke-width="2.5"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>';
-    fullscreenButton.addEventListener('click', function ()
-    {
-        if (document.fullscreenElement)
-        {
-            document.exitFullscreen();
-        }
-        else
-        {
-            document.getElementById('map').requestFullscreen();
-        }
-    });
-    fullscreenControlDiv.appendChild(fullscreenButton);
-
-    AddMapControl(fullscreenControlDiv, 'topright');
-
-    let currentLocationControlDiv = document.createElement('div');
-    currentLocationControlDiv.id = 'currentLocationControl';
-
-    let currentLocationButton = document.createElement('button');
-    currentLocationButton.title = 'Display current location';
-    currentLocationButton.classList.add(CSS_CLASS_MAP_CONTROL_BUTTON)
-    currentLocationControlDiv.appendChild(currentLocationButton);
-
-    let currentLocationButtonImage = document.createElement('div');
-    currentLocationButtonImage.id = 'currentLocationButtonImage'
-    currentLocationButtonImage.classList.add(CSS_CLASS_CURRENT_LOCATION_BUTTON_IMAGE);
-    currentLocationButton.appendChild(currentLocationButtonImage);
-
-    currentLocationButton.addEventListener('click', function ()
-    {
-        showLocation = !showLocation;
-        if (showLocation)
-        {
-            ShowCurrentLocation(true)
-        }
-        else
-        {
-            locationMarker.remove();
-            currentLocationButtonImage.style.backgroundPosition = '0 0';
-        }
-    });
-
-    AddMapControl(currentLocationControlDiv, 'topright');
-
-    let zoomControl = L.control.zoom({ position: 'topright' }).addTo(map);
-    zoomControl.getContainer().id = 'zoomControl';
-
-    let routeToggleButtonsDiv = document.createElement('div');
-    routeToggleButtonsDiv.id = 'routeToggleButtonsDiv';
-    routeToggleButtonsDiv.classList.add(CSS_CLASS_BUTTONDIV);
-
-    let routeDataResponse = await fetch('route-data');
-    if (routeDataResponse.ok)
-    {
-        let routes = await routeDataResponse.json();
-        routes.sort(CompareRoutes);
-        routes.forEach(route =>
-        {
-            AddRouteStopsToSearch(route);
-
-            if (route.routeShortName === '99') 
-            {
-                createRouteToggleButton(route, `${route.routeShortName} - North`, routeToggleButtonsDiv);
-                createRouteToggleButton(route, `${route.routeShortName} - South`, routeToggleButtonsDiv);
-            } 
-            else 
-            {
-                createRouteToggleButton(route, `${route.routeShortName} - ${route.routeLongName}`, routeToggleButtonsDiv);
+    bright.on('add', () => {
+        const gl = bright.getMaplibreMap();
+        const fallback = () => {
+            if (map.hasLayer(bright) && bright.getMaplibreMap() === gl) {
+                map.removeLayer(bright);
+                streets = topo.addTo(map);
             }
+        };
+        const timeout = setTimeout(fallback, 12000);
+        bright.once('remove', () => clearTimeout(timeout));
+        gl.once('load', () => clearTimeout(timeout));
+        gl.on('error', event => {
+            if (!gl.isStyleLoaded() && !event.tile && !event.sourceId) fallback();
         });
-        
-        AddMapOverlay(routeToggleButtonsDiv);
-
-        // The side panel changes size as the search and card open and close
-        new ResizeObserver(FitSidePanelAndRouteList).observe(sidePanelDiv);
-        map.on('resize', FitSidePanelAndRouteList);
-    }
-    
-    let alertsDiv = document.createElement('div');
-    alertsDiv.id = 'alertsDiv';
-    alertsDiv.classList.add(CSS_CLASS_ALERTSDIV);
-
-    let alertsCloseButton = document.createElement('button');
-    alertsCloseButton.id = 'alertsCloseButton';
-    alertsCloseButton.textContent = 'X';
-    alertsCloseButton.addEventListener('click', ToggleAlerts);
-    alertsCloseButton.classList.add(CSS_CLASS_ALERTS_CLOSE_BUTTON);
-    alertsDiv.appendChild(alertsCloseButton);
-    alertsDiv.hidden = true;
-    
-    response = await fetch('alerts');
-    if (response.ok)
-    {
-        let alerts = await response.json();
-        alerts.forEach(alert =>
-        {
-            let alertType = document.createElement('h1');
-            alertType.innerText = alert.alertType + ':';
-            alertsDiv.appendChild(alertType);
-            
-            alertsDiv.appendChild(document.createElement('br'));
-
-            let alertText = document.createElement('h2');
-            alertText.innerText =  alert.descriptionText;
-            alertsDiv.appendChild(alertText);
-            
-            alertsDiv.appendChild(document.createElement('br'));
-
-            let alertActivePeriod = document.createElement('p');
-            alertActivePeriod.innerText =  'Active from: ' + alert.activePeriod.start + ' - ' + alert.activePeriod.end;
-            alertsDiv.appendChild(alertActivePeriod);
-            
-            alertsDiv.appendChild(document.createElement('br'));
-
-            let affectedRoutes = document.createElement('h4');
-            affectedRoutes.innerText =  'Affected Routes / Stops:';
-            alertsDiv.appendChild(affectedRoutes);
-            
-            alertsDiv.appendChild(document.createElement('br'));
-
-            alert.routeAndStopInfo.forEach(info =>
-            {
-                let affectedRouteAndStopText = document.createElement('p');
-                affectedRouteAndStopText.innerText = '  ' + info.routeShortName + ': ' + info.stopName;
-                alertsDiv.appendChild(affectedRouteAndStopText);
-            });
-
-            alertsDiv.appendChild(document.createElement('hr'));
-        });
-        
-        AddMapOverlay(alertsDiv);
-    }
-    
-    if (isMobile())
-    {
-        iconSize = 100;
-        stopIconSize = [43, 60];
-        map.getContainer().classList.add(CSS_CLASS_MOBILE);
-        fullscreenControlDiv.classList.add('hidden');
-    }
-
-    await UpdateMarkers(true);
-    loading = false;
+        gl.on('webglcontextlost', () => setTimeout(fallback, 0));
+        AdjustMapLabels(gl);
+    });
+    streets = bright;
 }
+streets.addTo(map);
 
 function AdjustMapLabels(maplibreMap)
 {
@@ -325,941 +61,578 @@ function AdjustMapLabels(maplibreMap)
         });
     });
 }
+const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom: 19, attribution: 'Tiles © Esri, Maxar, Earthstar Geographics'
+});
+const busLayer = L.layerGroup().addTo(map);
+const lineLayer = L.layerGroup().addTo(map);
+const stopLayer = L.layerGroup().addTo(map);
+const selected = new Set();
+const routes = new Map();
+const stops = new Map();
+const artwork = {}, orientations = new Map();
+let buses = [], alerts = [], active, highlight, locationMarker;
+let routeSize = wide.matches ? 'half' : 'peek';
+let showStops = false, feed = null, failed = false;
+let toastTimer, timer, current, detailVersion = 0, iconId = 0;
+let nextPoll = 0, countdownTimer;
 
-function StopMapEvents(div)
-{
-    L.DomEvent.disableClickPropagation(div);
-    L.DomEvent.disableScrollPropagation(div);
+function node(tag, text, className) {
+    const item = document.createElement(tag);
+    if (text != null) item.textContent = text;
+    if (className) item.className = className;
+    return item;
 }
 
-// On short screens the side panel and route list share the height
-function FitSidePanelAndRouteList()
-{
-    let sidePanel = document.getElementById('sidePanel');
-    if (sidePanel.classList.contains('hidden'))
-    {
-        return;
+function notify(text) {
+    clearTimeout(toastTimer);
+    $('toast').textContent = text;
+    $('toast').hidden = false;
+    toastTimer = setTimeout(() => $('toast').hidden = true, 3800);
+}
+
+async function request(path, params, signal) {
+    const url = path + (params ? '?' + new URLSearchParams(params) : '');
+    const timeout = new AbortController();
+    const cancel = () => timeout.abort();
+    signal?.addEventListener('abort', cancel);
+    const id = setTimeout(cancel, 9000);
+    try {
+        const response = await fetch(url, {signal: timeout.signal, cache: 'no-store'});
+        if (!response.ok) throw new Error(path);
+        return await response.json();
+    } finally {
+        clearTimeout(id);
+        signal?.removeEventListener('abort', cancel);
     }
+}
 
-    let routeList = document.getElementById('routeToggleButtonsDiv');
-    let routeListBottom = routeList.getBoundingClientRect().bottom;
-    let sidePanelLimit = routeListBottom - parseFloat(getComputedStyle(routeList).minHeight) - SIDE_PANEL_GAP;
+function routeKey(bus) {
+    const number = String(bus.routeShortName);
+    if (number !== '99') return number;
+    const direction = /\b(North|South)bound/i.exec(bus.tripHeadsign) ||
+        /^99 Direct (North|South)\b/i.exec(bus.tripHeadsign);
+    return number + (direction ? direction[1][0].toUpperCase() : '');
+}
 
-    let infoCardBody = document.getElementById('infoCardBody');
-    let stopSearchResults = document.getElementById('stopSearchResults');
+function busKey(bus) {
+    return JSON.stringify([bus.vehicleId, bus.tripId]);
+}
 
-    // Each part keeps its first lines visible even if that means covering the route list, which stays scrollable behind it
-    let shrinkableParts =
-    [
-        { element: document.getElementById('infoCard'), lastKeptChild: () => infoCardBody.querySelector('.' + CSS_CLASS_ARRIVAL_ROW) ?? infoCardBody },
-        { element: stopSearchResults, lastKeptChild: () => stopSearchResults.children[1] ?? stopSearchResults.lastElementChild }
-    ];
+function electric(bus) {
+    const label = bus.vehicleLabel?.trim() || '';
+    return /^\d+E$/i.test(label) || (/^\d+$/.test(label) && Number(label) >= 285 && Number(label) <= 303);
+}
 
-    shrinkableParts.forEach(part => part.element.style.maxHeight = '');
-
-    let overflow = sidePanel.getBoundingClientRect().bottom - sidePanelLimit;
-    shrinkableParts.forEach(part =>
-    {
-        let height = part.element.offsetHeight;
-        let lastKeptChild = part.lastKeptChild();
-        let minimumHeight = lastKeptChild ? lastKeptChild.getBoundingClientRect().bottom - part.element.getBoundingClientRect().top : 0;
-        let shrink = Math.min(overflow, height - minimumHeight);
-
-        if (height > 0 && shrink > 0)
-        {
-            part.element.style.maxHeight = (height - shrink) + 'px';
-            overflow -= shrink;
-        }
+function busIcon(bus, size) {
+    const label = String(bus.routeShortName) === '99' && /^99 Direct\b/i.test(bus.tripHeadsign) ? '99D' : routeKey(bus);
+    const angle = bus.position.bearing;
+    const known = Number.isFinite(angle) && angle >= 0 && angle <= 360;
+    const key = busKey(bus);
+    const previous = orientations.get(key);
+    const radians = angle * Math.PI / 180;
+    const north = label === '99N' || (label !== '99S' &&
+        (known && Math.abs(Math.cos(radians)) > 0.01 ? Math.cos(radians) > 0 : previous?.north ?? false));
+    const east = known && Math.abs(Math.sin(radians)) > 0.15 ? Math.sin(radians) > 0 : previous?.east ?? !north;
+    orientations.set(key, {north, east});
+    const svg = artwork[(electric(bus) ? '' : 'Standard') + (north ? 'Rear' : 'Front')].cloneNode(true);
+    if (north === east) svg.querySelector('#bus-body').setAttribute('transform', 'translate(120 0) scale(-1 1)');
+    const arrow = svg.querySelector('#heading');
+    if (known) arrow.setAttribute('transform', 'rotate(' + angle + ' 60 60)');
+    else arrow.remove();
+    const text = svg.querySelector('#route text');
+    text.textContent = label;
+    text.setAttribute('font-family', 'Nunito, sans-serif');
+    text.setAttribute('font-weight', '900');
+    const fontSize = label.length <= 3 ? 28.8 : 1.2 * Math.min(19, 57 / label.length);
+    text.setAttribute('font-size', fontSize);
+    text.setAttribute('y', 47 + fontSize * 0.355);
+    if (label.length >= 3) {
+        const badge = svg.querySelector('#route rect');
+        const width = label.length === 3 ? 68 : 58;
+        badge.setAttribute('x', 60 - width / 2);
+        badge.setAttribute('width', width);
+    }
+    const prefix = 'bus-' + (++iconId) + '-';
+    svg.querySelectorAll('[id]').forEach(el => el.id = prefix + el.id);
+    svg.querySelectorAll('[fill="url(#blue)"]').forEach(el => el.setAttribute('fill', 'url(#' + prefix + 'blue)'));
+    return L.divIcon({
+        html: svg, className: 'bus' + (active?.bus === key ? ' selected' : ''),
+        iconSize: [size, size], iconAnchor: [size / 2, size / 2]
     });
-
-    routeList.style.setProperty('--available-height', (routeListBottom - sidePanel.getBoundingClientRect().bottom - SIDE_PANEL_GAP) + 'px');
 }
 
-function AddMapControl(div, position)
-{
-    StopMapEvents(div);
-
-    let control = L.control({ position: position });
-    control.onAdd = () => div;
-    control.addTo(map);
+function renderBuses() {
+    if (Object.keys(artwork).length !== 4) return;
+    busLayer.clearLayers();
+    const size = map.getZoom() >= 16 ? 76 : map.getZoom() >= 14 ? 66 : 54;
+    for (const bus of buses) {
+        if (selected.size && !selected.has(routeKey(bus))) continue;
+        const position = L.latLng(bus.position.latitude, bus.position.longitude);
+        const title = bus.tripHeadsign + (bus.vehicleLabel ? ' · Bus ' + bus.vehicleLabel : '');
+        const marker = L.marker(position, {title, icon: busIcon(bus, size), autoPanOnFocus: false})
+            .on('click', () => openDetail({bus: busKey(bus)})).addTo(busLayer);
+        marker.getElement().setAttribute('aria-label', title);
+    }
+    updateCount();
 }
 
-// Leaflet has no centred control positions, so these are placed by CSS instead
-function AddMapOverlay(div)
-{
-    StopMapEvents(div);
-    map.getContainer().appendChild(div);
+function updateCount() {
+    $('count').textContent = selected.size ? [...selected].join(', ') :
+        'Guelph Transit' + (buses.length ? ' · ' + buses.length + ' buses' : '');
+    $('clear').hidden = !selected.size;
 }
 
-function CreateMapTypeControl(streetLayer, satelliteLayer)
-{
-    let mapTypeControlDiv = document.createElement('div');
-    mapTypeControlDiv.id = 'mapTypeControl';
-    mapTypeControlDiv.classList.add(CSS_CLASS_MAP_TYPE_CONTROL);
-
-    let streetButton = document.createElement('button');
-    streetButton.textContent = 'Map';
-    streetButton.classList.add(CSS_CLASS_MAP_TYPE_BUTTON_ACTIVE);
-    mapTypeControlDiv.appendChild(streetButton);
-
-    let satelliteButton = document.createElement('button');
-    satelliteButton.textContent = 'Satellite';
-    mapTypeControlDiv.appendChild(satelliteButton);
-
-    function SelectMapType(activeButton, inactiveButton, activeLayer, inactiveLayer)
-    {
-        inactiveLayer.remove();
-        activeLayer.addTo(map);
-        activeButton.classList.add(CSS_CLASS_MAP_TYPE_BUTTON_ACTIVE);
-        inactiveButton.classList.remove(CSS_CLASS_MAP_TYPE_BUTTON_ACTIVE);
-    }
-
-    streetButton.addEventListener('click', () => SelectMapType(streetButton, satelliteButton, streetLayer, satelliteLayer));
-    satelliteButton.addEventListener('click', () => SelectMapType(satelliteButton, streetButton, satelliteLayer, streetLayer));
-
-    return mapTypeControlDiv;
+function elapsed(seconds) {
+    if (seconds < 60) return seconds + 's ago';
+    if (seconds < 3600) return Math.floor(seconds / 60) + ' min ago';
+    if (seconds < 86400) return Math.floor(seconds / 3600) + ' hr ago';
+    return Math.floor(seconds / 86400) + ' days ago';
 }
 
-function createRouteToggleButton(route, label, routeToggleButtonsDiv) {
-    const btn = document.createElement('button');
-    btn.textContent = label;
-    btn.id = route.routeShortName;
-    btn.style.backgroundColor = '#' + route.routeColor;
-    btn.classList.add(CSS_CLASS_BUTTON);
-    btn.addEventListener('click', async () => await ToggleRoute(route, btn));
-    routeToggleButtonsDiv.appendChild(btn);
-}
-
-function ShowCurrentLocation(setMapCenter)
-{
-    document.getElementById('currentLocationButtonImage').style.backgroundPosition = '0 0';
-    
-    if (locationMarker)
-    {
-        locationMarker.remove();
-    }
-
-    if (navigator.geolocation)
-    {
-        navigator.geolocation.getCurrentPosition(position =>
-        {
-            let pos =
-            {
-                lat: position.coords.latitude,
-                lng: position.coords.longitude
-            };
-            
-            locationMarker = L.marker(pos,
-            {
-                icon: L.icon({ iconUrl: 'current_location.png', iconSize: [30, 30], iconAnchor: [15, 30] })
-            }).addTo(map);
-            
-            if (setMapCenter)
-            {
-                map.setView(pos, 16);
-            }
-            
-            document.getElementById('currentLocationButtonImage').style.backgroundPosition = (-45 * 9) + 'px 0';
-        },
-        error =>
-        {
-            showLocation = false;
-            alert('Could not get your location: ' + error.message);
-        },
-        { timeout: 15000 });
-    }
-}
-
-function getBusIconUrl(bearing)
-{
-    let iconUrl = 'bus.png';
-
-    //North
-    if (337.5 < bearing || bearing <= 22.5)
-    {
-        iconUrl = 'bus-north.png';
-    }
-    //Northeast
-    else if (22.5 < bearing && bearing <= 67.5)
-    {
-        iconUrl = 'bus-northeast.png';
-    }
-    //East
-    else if (67.5 < bearing && bearing <= 112.5) 
-    {
-        iconUrl = 'bus-east.png';
-    }
-    //Southeast
-    else if (112.5 < bearing && bearing <= 157.5)
-    {
-        iconUrl = 'bus-southeast.png';
-    }
-    //South
-    else if (157.5 < bearing && bearing <= 202.5)
-    {
-        iconUrl = 'bus-south.png';
-    }
-    //Southwest
-    else if (202.5 < bearing && bearing <= 247.5)
-    {
-        iconUrl = 'bus-southwest.png';
-    }
-    //West
-    else if (247.5 < bearing && bearing <= 292.5)
-    {
-        iconUrl = 'bus-west.png';
-    }
-    //Northwest
-    else if (292.5 < bearing && bearing <= 337.5)
-    {
-        iconUrl = 'bus-northwest.png';
-    }
-    else if (bearing === undefined)
-    {
-        console.log('Could not determine direction of bus with undefined bearing');
-    }
-    else
-    {
-        console.warn(`Could not determine directional icon for bearing ${bearing}`);
-    }
-
-    return iconUrl;
-}
-
-async function UpdateMarkers(fetchNewData)
-{
-    if (fetchNewData)
-    {
-        let response = await fetch('bus-positions');
-        if (response.ok)
-        {
-            busPositions = await response.json();
-        }
-    }
-
-    busPositionMarkers.forEach(marker =>
-    {
-        marker.remove();
+function clock(unix) {
+    return new Date(unix * 1000).toLocaleTimeString('en-CA', {
+        hour: 'numeric', minute: '2-digit', timeZone: 'America/Toronto'
     });
-    busPositionMarkers = [];
+}
 
-    const selectedBtns = document.getElementsByClassName(CSS_CLASS_SELECTED);
-
-    function shouldShowBus(bus)
-    {
-        if (selectedBtns.length === 0) return true;
-
-        const labelText = (bus.routeShortName ?? "").toString();
-        if (labelText === "99")
-        {
-            const parts = (bus.tripHeadsign || "").split(" ");
-            const suffix = (parts.length > 2) ? parts[2].charAt(0) : "";
-
-            if (suffix === "N")
-            {
-                for (const btn of selectedBtns)
-                {
-                    if (btn.innerText === "99 - North") return true;
-                }
-                return false;
-            }
-
-            if (suffix === "S")
-            {
-                for (const btn of selectedBtns)
-                {
-                    if (btn.innerText === "99 - South") return true;
-                }
-                return false;
-            }
-
-            for (const btn of selectedBtns)
-            {
-                if (btn.innerText.startsWith("99 -")) return true;
-            }
-            return false;
-        }
-        return selectedBtns.namedItem(labelText);
+function displayAge() {
+    const now = performance.now();
+    const status = FeedHealth.status(feed, failed, now);
+    if (status === 'No scheduled service' && buses.length) {
+        buses = [];
+        renderBuses();
+        if (active?.bus) loadDetail();
     }
-
-    busPositions.forEach(bus =>
-    {
-        if (!shouldShowBus(bus))
-        {
-            return;
-        }
-
-        const busIconUrl = getBusIconUrl(bus.position.bearing);
-
-        let labelText = bus.routeShortName;
-        if (labelText === '99')
-        {
-            let splitHeadsign = bus.tripHeadsign.split(' ');
-
-            if (splitHeadsign.length > 2)
-            {
-                labelText += bus.tripHeadsign.split(' ')[2].charAt(0);
-            }
-        }
-
-        let labelFontSize = labelText.length > 2 ? '10px' : '17px';
-        if (isMobile())
-        {
-            labelFontSize = labelText.length > 2 ? '17px' : '24px';
-        }
-
-        let markerContent = document.createElement('div');
-        markerContent.textContent = labelText;
-        markerContent.style.backgroundImage = `url(${busIconUrl})`;
-        markerContent.style.fontSize = labelFontSize;
-        markerContent.style.color = '#' + bus.routeColour;
-
-        let marker = L.marker(
-        {
-            lat: bus.position.latitude,
-            lng: bus.position.longitude
-        },
-        {
-            icon: L.divIcon(
-            {
-                html: markerContent,
-                className: 'busMarker',
-                iconSize: [iconSize, iconSize],
-                iconAnchor: [iconSize / 2, iconSize]
-            })
-        });
-
-        marker.on('click', async () => await ShowInfoCard(bus.tripHeadsign || bus.routeShortName, () => CreateBusTripInfo(bus.tripId)));
-
-        marker.addTo(map);
-        busPositionMarkers.push(marker);
-    });
-
-    if (showLocation)
-    {
-        ShowCurrentLocation(false);
-    }
-
-    if (fetchNewData && infoCardRefresh)
-    {
-        await infoCardRefresh();
+    const error = status === 'Possible data error';
+    $('freshness').classList.toggle('live', status === 'Live');
+    $('freshness').classList.toggle('error', error);
+    $('freshness').title = error ? 'Bus positions may be delayed or wrong. Tap to retry.' : 'Refresh bus positions';
+    const remaining = nextPoll - now;
+    const secondsLeft = Math.max(1, Math.ceil(remaining / 1000));
+    const countdown = 'Next update in ' + secondsLeft + (secondsLeft === 1 ? ' second' : ' seconds');
+    $('freshness').textContent = status + ' · ' + countdown;
+    if (active?.bus) {
+        const bus = buses.find(b => busKey(b) === active.bus);
+        if (!bus) return;
+        const seconds = FeedHealth.age(bus.observedAt, FeedHealth.now(feed, now));
+        $('age').textContent = (error ? 'Possible data error · ' : '') +
+            (seconds == null ? 'Position age unknown' : 'Position reported ' + elapsed(seconds) +
+            (seconds > 90 ? ' · Stale' : seconds > 60 ? ' · Delayed' : ''));
     }
 }
 
-document.addEventListener('DOMContentLoaded', InitializeMap);
-
-setInterval(async function()
-{
-    secCount--;
-    if (secCount <= 0)
-    {
-        secCount = UPDATE_INTERVAL_SEC;
-        await UpdateMarkers(true);
-    }
-    
-    if (!loading)
-    {
-        document.getElementById('countdownHeading').textContent = 'Next update in ' + secCount + ' seconds';
-    }
-}, 1000);
-
-function GenerateArrows(line)
-{
-    return L.polylineDecorator(line,
-    {
-        patterns:
-        [
-            {
-                offset: '10%',
-                endOffset: '10%',
-                repeat: '10%',
-                symbol: L.Symbol.arrowHead(
-                {
-                    pixelSize: 9,
-                    polygon: false,
-                    pathOptions: { color: line.options.color, weight: 3, opacity: 1 }
-                })
-            }
-        ]
-    }).addTo(map);
+function tickCountdown() {
+    clearTimeout(countdownTimer);
+    if (document.hidden) return;
+    displayAge();
+    const remaining = nextPoll - performance.now();
+    const untilBoundary = remaining > 0 ? remaining - (Math.ceil(remaining / 1000) - 1) * 1000 : 1000;
+    countdownTimer = setTimeout(tickCountdown, Math.ceil(untilBoundary));
 }
 
-async function ToggleRoute(route, btn)
-{
-    if (!btn.classList.contains(CSS_CLASS_SELECTED))
-    {
-        let response = await fetch('shape-coords-for-route-id?' + new URLSearchParams({ routeId: route.routeId , routeButtonText: btn.textContent}));
-        let coordSetList = [];
-        if (response.ok)
-        {
-            coordSetList = await response.json();
+async function refresh() {
+    if (document.hidden || current) return;
+    clearTimeout(timer);
+    nextPoll = performance.now() + 5000;
+    const controller = current = new AbortController();
+    tickCountdown();
+    try {
+        const data = await request('bus-positions', {health: 1}, controller.signal);
+        if (current !== controller) return;
+        feed = FeedHealth.read(data, performance.now(), feed);
+        buses = FeedHealth.status(feed, false, performance.now()) === 'No scheduled service' ? [] : feed.positions;
+        failed = false;
+    } catch {
+        if (current !== controller) return;
+        failed = true;
+    } finally {
+        if (current === controller) {
+            current = null;
+            timer = setTimeout(refresh, Math.max(0, nextPoll - performance.now()));
+            renderBuses();
+            tickCountdown();
+            if (active?.bus || active?.stop) loadDetail();
         }
+    }
+}
 
-        let routeObj =
-        {
-            route: route,
-            routeButtonText: btn.textContent,
-            lines: []
+function suspend() {
+    clearTimeout(timer);
+    clearTimeout(countdownTimer);
+    current?.abort();
+    current = null;
+    detailVersion++;
+}
+
+document.addEventListener('visibilitychange', () => document.hidden ? suspend() : refresh());
+window.addEventListener('pagehide', suspend);
+window.addEventListener('pageshow', event => { if (event.persisted) refresh(); });
+window.addEventListener('online', refresh);
+$('freshness').onclick = () => {
+    closeSearch();
+    refresh();
+};
+
+function renderLines() {
+    lineLayer.clearLayers();
+    stopLayer.clearLayers();
+    const visible = new Set();
+    for (const key of selected) {
+        const route = routes.get(key);
+        if (route.shapes?.length) {
+            L.polyline(route.shapes, {color: route.color, weight: 5, opacity: .87, interactive: false}).addTo(lineLayer);
+        }
+        if (showStops) {
+            for (const stop of route.routeStops) {
+                if (!route.direction || route.stopIds?.includes(stop.stopId)) visible.add(stop.stopId);
+            }
+        }
+    }
+    if (showStops) {
+        for (const stop of stops.values()) {
+            if (selected.size && !visible.has(stop.stopId)) continue;
+            L.circleMarker([stop.stopLat, stop.stopLon], {
+                radius: 6, weight: 2, color: '#194068', fillColor: 'white', fillOpacity: 1
+            }).on('click', () => openDetail({stop})).addTo(stopLayer);
+        }
+    }
+}
+
+async function loadRoute(route) {
+    const {routeId, routeButtonText, direction} = route;
+    const tripHeadsign = '99 Mainline ' + direction + 'bound';
+    try {
+        const [shapes, ids] = await Promise.all([
+            request('shape-coords-for-route-id', {routeId, routeButtonText}),
+            direction ? request('stop-ids-for-trip-headsign', {tripHeadsign}) : null
+        ]);
+        route.shapes = shapes;
+        route.stopIds = ids;
+        renderLines();
+    } catch {
+        notify('Route line unavailable. Bus filters are still active.');
+    }
+}
+
+function applyFilters() {
+    for (const [key, route] of routes) route.button.setAttribute('aria-pressed', selected.has(key));
+    updateCount();
+    renderBuses();
+    renderLines();
+}
+
+function toggleRoute(route) {
+    if (selected.has(route.key)) selected.delete(route.key);
+    else {
+        selected.add(route.key);
+        if (!route.shapes) loadRoute(route);
+    }
+    applyFilters();
+}
+
+function makeButton(route) {
+    const button = node('button');
+    const badge = node('span', route.key, 'badge');
+    badge.style.setProperty('--color', route.color);
+    const rgb = route.color.match(/[a-f\d]{2}/gi).map(value => parseInt(value, 16) / 255);
+    const luminance = rgb.reduce((sum, n, i) => sum + [0.2126, 0.7152, 0.0722][i] * Math.pow((n + .055) / 1.055, 2.4), 0);
+    badge.style.setProperty('--text', luminance > .18 ? '#050b12' : 'white');
+    button.append(badge, node('span', route.name, 'name'));
+    button.setAttribute('aria-label', route.key + ' ' + route.name);
+    button.setAttribute('aria-pressed', selected.has(route.key));
+    button.onclick = () => toggleRoute(route);
+    return button;
+}
+
+async function loadRoutes() {
+    const catalogue = await request('route-data');
+    const rank = route => route.routeShortName === '99' ? 0 : parseInt(route.routeShortName) || 100;
+    $('routes').replaceChildren();
+    for (const data of catalogue.sort((a, b) => rank(a) - rank(b))) {
+        for (const stop of data.routeStops) stops.set(stop.stopId, stop);
+        for (const direction of data.routeShortName === '99' ? ['North', 'South'] : ['']) {
+            const key = data.routeShortName + direction.slice(0, 1);
+            const name = data.routeLongName + (direction ? ' ' + direction + 'bound' : '');
+            const color = /^[\da-f]{6}$/i.test(data.routeColor) ? '#' + data.routeColor : '#245586';
+            const routeButtonText = data.routeShortName + ' - ' + (direction || name);
+            const route = {...data, key, name, color, direction, routeButtonText};
+            route.button = makeButton(route);
+            $('routes').append(route.button);
+            routes.set(key, route);
+        }
+    }
+    renderLines();
+    if ($('search').value) search();
+}
+
+function closeSearch(restoreFocus = false) {
+    if ($('searchBar').hidden) return;
+    $('results').hidden = true;
+    $('search').value = '';
+    $('search').blur();
+    $('searchBar').hidden = true;
+    $('openSearch').hidden = false;
+    $('openSearch').setAttribute('aria-expanded', 'false');
+    if (restoreFocus) $('openSearch').focus({preventScroll: true});
+}
+
+$('openSearch').onclick = () => {
+    $('options').hidden = true;
+    $('openSearch').hidden = true;
+    $('openSearch').setAttribute('aria-expanded', 'true');
+    $('searchBar').hidden = false;
+    $('search').focus({preventScroll: true});
+};
+$('closeSearch').onclick = () => closeSearch(true);
+document.addEventListener('pointerdown', event => {
+    if (!event.target.closest('header')) closeSearch();
+}, true);
+
+function search() {
+    const value = $('search').value.trim().toLowerCase();
+    const results = $('results');
+    results.replaceChildren();
+    results.hidden = !value;
+    if (!value) return;
+    const matches = [...routes.values()].filter(r => r.key.toLowerCase().startsWith(value) || r.name.toLowerCase().includes(value));
+    for (const route of matches.slice(0, 4)) {
+        const item = makeButton(route);
+        item.onclick = () => {
+            closeSearch();
+            closeDetail();
+            if (!selected.has(route.key)) toggleRoute(route);
+            setSize(wide.matches ? 'half' : 'peek');
+            route.button.scrollIntoView({block: 'nearest', inline: 'nearest'});
         };
-        
-        coordSetList.forEach(coordSet =>
-        {
-            let line = L.polyline(coordSet, { color: '#' + route.routeColor, weight: 3, opacity: 1 }).addTo(map);
-            routeObj.lines.push(line, GenerateArrows(line));
-        });
-
-        displayedRoutes.push(routeObj);
-
-        if(showStops)
-        {
-            DisplayStops(route, btn.textContent);
-        }
-
-        btn.classList.add(CSS_CLASS_SELECTED);
+        results.append(item);
     }
-    else
-    {
-        let displayedRouteIndex = displayedRoutes.findIndex(displayedRoute => displayedRoute.routeButtonText === btn.textContent);
-        displayedRoutes[displayedRouteIndex].lines.forEach(line => line.remove());
-        displayedRoutes.splice(displayedRouteIndex, 1);
-
-        if(showStops)
-        {
-            let displayedStopIndex = displayedStops.findIndex(displayedStopList => displayedStopList.routeButtonText === btn.textContent);
-            RemoveStopMarkers(displayedStops[displayedStopIndex].stops);
-            displayedStops.splice(displayedStopIndex, 1);
-        }
-
-        btn.classList.remove(CSS_CLASS_SELECTED);
+    const stopsFound = [...stops.values()].filter(s => s.stopId.startsWith(value) || s.stopName.toLowerCase().includes(value));
+    for (const stop of stopsFound.slice(0, 8)) {
+        const item = node('button', stop.stopName);
+        item.append(node('small', '#' + stop.stopId));
+        item.onclick = () => {
+            closeSearch();
+            openDetail({stop});
+            const zoom = 17;
+            const offset = wide.matches ? [$('sheet').offsetWidth / 2, 0] : [0, -$('sheet').offsetHeight / 2 + 53];
+            const center = map.project([stop.stopLat, stop.stopLon], zoom).subtract(offset);
+            map.setView(map.unproject(center, zoom), zoom);
+        };
+        results.append(item);
     }
-    
-    await UpdateMarkers(false);
+    if (!results.childElementCount) results.append(node('p', routes.size ? 'No stops or routes found.' : 'Loading routes…'));
 }
 
-function ToggleStops()
-{
+$('search').oninput = search;
+$('searchBar').onsubmit = event => {
+    event.preventDefault();
+    $('results').querySelector('button')?.click();
+};
+$('clear').onclick = () => {
+    selected.clear();
+    applyFilters();
+};
+
+function setSize(size) {
+    if (active && size === 'peek') return closeDetail();
+    if (!active) routeSize = size;
+    $('sheet').dataset.size = size;
+    $('toggle').setAttribute('aria-expanded', size !== 'peek');
+    $('toggle').title = size === 'peek' ? 'Show route list' : 'Collapse routes';
+    if (size === 'full') $('options').hidden = true;
+}
+
+$('toggle').onclick = () => setSize(routeSize === 'peek' ? 'half' : 'peek');
+$('expand').onclick = () => setSize('full');
+const grip = $('grip');
+let drag;
+grip.onpointerdown = event => {
+    grip.setPointerCapture(event.pointerId);
+    drag = {y: event.clientY, height: $('sheet').offsetHeight};
+};
+grip.onpointermove = event => {
+    if (!drag) return;
+    const delta = (wide.matches ? 1 : -1) * (event.clientY - drag.y);
+    $('sheet').style.height = 'clamp(var(--peek), ' + (drag.height + delta) + 'px, var(--full))';
+};
+grip.onpointerup = () => {
+    if (!drag) return;
+    const sheet = $('sheet');
+    const target = sheet.offsetHeight;
+    const choices = ['peek', 'half', 'full'].map(size => {
+        sheet.style.height = 'var(--' + size + ')';
+        return {size, distance: Math.abs(sheet.offsetHeight - target)};
+    });
+    sheet.style.height = '';
+    drag = null;
+    setSize(choices.sort((a, b) => a.distance - b.distance)[0].size);
+};
+grip.onpointercancel = () => {
+    drag = null;
+    $('sheet').style.height = '';
+};
+
+function closeDetail() {
+    detailVersion++;
+    active = null;
+    highlight?.remove();
+    $('detail').hidden = true;
+    $('heading').hidden = $('routes').hidden = false;
+    setSize(routeSize);
+    renderBuses();
+}
+
+function openDetail(selection) {
+    closeSearch();
+    $('options').hidden = true;
+    active = selection;
+    highlight?.remove();
+    if (active.stop) {
+        highlight = L.circleMarker([active.stop.stopLat, active.stop.stopLon], {
+            color: 'white', weight: 4, radius: 10, fillColor: '#0061d5', fillOpacity: 1
+        }).addTo(map);
+    }
+    $('detail').hidden = false;
+    $('heading').hidden = $('routes').hidden = true;
+    $('body').textContent = 'Loading…';
+    $('body').scrollTop = 0;
+    $('fleet').textContent = $('age').textContent = '';
+    setSize('half');
+    renderBuses();
+    loadDetail();
+}
+
+async function loadDetail() {
+    const version = ++detailVersion;
+    const body = $('body');
+    const title = $('title');
+    if (active.about) {
+        title.textContent = 'Guelph Transit Map';
+        body.replaceChildren($('credits').content.cloneNode(true));
+        return;
+    }
+    if (active.alerts) {
+        title.textContent = 'Service alerts';
+        body.replaceChildren();
+        if (!alerts?.length) body.textContent = alerts ? 'No active alerts.' : 'Alerts unavailable.';
+        for (const alert of alerts || []) {
+            body.append(node('h2', alert.alertType), node('p', alert.descriptionText));
+        }
+        return;
+    }
+    const stop = active.stop;
+    const bus = active.bus && buses.find(item => busKey(item) === active.bus);
+    if (!stop && !bus) {
+        $('age').textContent = '';
+        body.textContent = 'This bus is no longer reporting on this trip.';
+        return;
+    }
+    title.textContent = stop ? stop.stopName : bus.tripHeadsign || 'Route ' + bus.routeShortName;
+    $('fleet').textContent = stop ? 'Stop #' + stop.stopId :
+        bus.vehicleLabel ? 'Bus ' + bus.vehicleLabel + (electric(bus) ? ' · Electric' : '') : '';
+    displayAge();
+    const path = stop ? 'stop-arrivals' : 'bus-trip';
+    const key = stop ? stop.stopId : bus.tripId;
+    try {
+        const result = await request(path, stop ? {stopId: key} : {tripId: key});
+        if (version !== detailVersion) return;
+        const rows = stop ? result : result.nextStops;
+        body.replaceChildren();
+        if (!stop && result.delaySeconds != null) {
+            const mins = Math.round(result.delaySeconds / 60);
+            body.append(node('strong', !mins ? 'On time' : Math.abs(mins) + (mins > 0 ? ' min late' : ' min early')));
+        }
+        body.append(node('h2', stop ? 'Upcoming arrivals' : 'Next stops'));
+        if (!rows.length) body.append(node('p', 'No upcoming times available.'));
+        for (const row of rows) {
+            const item = node('div', null, 'row');
+            const currentTime = feed ? FeedHealth.now(feed, performance.now()) : Date.now() / 1000;
+            const mins = Math.round((row.arrivalTime - currentTime) / 60);
+            const time = mins >= 60 ? clock(row.arrivalTime) : mins <= 0 ? 'Now' : mins + ' min';
+            item.append(node('span', row.stopName || row.tripHeadsign || row.routeShortName), node('strong', time));
+            body.append(item);
+        }
+    } catch {
+        if (version === detailVersion) body.textContent = 'Upcoming times unavailable.';
+    }
+}
+
+$('close').onclick = closeDetail;
+$('alerts').onclick = () => openDetail({alerts: true});
+$('about').onclick = () => openDetail({about: true});
+$('plus').onclick = () => map.zoomIn();
+$('minus').onclick = () => map.zoomOut();
+$('layers').onclick = () => {
+    closeSearch();
+    $('options').hidden = !$('options').hidden;
+};
+$('satellite').onclick = () => {
+    const on = map.hasLayer(streets);
+    map.removeLayer(on ? streets : satellite);
+    map.addLayer(on ? satellite : streets);
+    $('satellite').setAttribute('aria-pressed', on);
+};
+$('stops').onclick = () => {
     showStops = !showStops;
-    let toggleStopsButton = document.getElementById('toggleStopsButton');
-
-    if(showStops)
-    {
-        toggleStopsButton.classList.add(CSS_CLASS_TOGGLE_BUTTON_ACTIVE);
-
-        displayedRoutes.forEach(displayedRoute => DisplayStops(displayedRoute.route, displayedRoute.routeButtonText));
+    $('stops').setAttribute('aria-pressed', showStops);
+    renderLines();
+};
+$('reset').onclick = () => {
+    closeDetail();
+    $('options').hidden = true;
+    $('clear').click();
+    if (showStops) $('stops').click();
+    if (map.hasLayer(satellite)) $('satellite').click();
+    locationMarker?.remove();
+    map.setView(initial(), 15);
+};
+$('locate').onclick = () => {
+    $('options').hidden = true;
+    const denied = () => notify('Location unavailable. Check your browser permissions.');
+    if (!navigator.geolocation) return denied();
+    navigator.geolocation.getCurrentPosition(({coords}) => {
+        const point = [coords.latitude, coords.longitude];
+        locationMarker?.remove();
+        locationMarker = L.circleMarker(point, {
+            radius: 9, color: 'white', fillColor: '#0078ff', fillOpacity: 1, weight: 3
+        }).addTo(map);
+        map.setView(point, 16);
+    }, denied, {timeout: 10000});
+};
+map.on('click', () => {
+    closeSearch();
+    $('options').hidden = true;
+    if (active) closeDetail();
+});
+document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if (!$('searchBar').hidden) {
+        event.preventDefault();
+        closeSearch(true);
     }
-    else
-    {
-        toggleStopsButton.classList.remove(CSS_CLASS_TOGGLE_BUTTON_ACTIVE);
-        
-        displayedStops.forEach(displayedStop => RemoveStopMarkers(displayedStop.stops));
-        displayedStops = [];
-    }
-}
+    else if (!$('options').hidden) $('options').hidden = true;
+    else if (active) closeDetail();
+    else setSize('peek');
+});
+map.on('zoomend', renderBuses);
+new ResizeObserver(() => map.invalidateSize({pan: false})).observe($('map'));
 
-function ToggleAlerts()
-{
-    ToggleMapControls();
-
-    let alertsDiv = document.getElementById('alertsDiv');
-    if(alertsDiv.hidden)
-    {
-        alertsDiv.hidden = false;
-    }
-    else
-    {
-        alertsDiv.hidden = true;
-    }
-}
-
-async function DisplayStops(route, routeButtonText)
-{
-    let stopList = [];
-    let isRoute99 = false;
-
-    let stopObj = 
-    {
-        routeId: route.routeId,
-        routeButtonText: routeButtonText,
-        stops: []
-    };
-
-    if (routeButtonText === "99 - North")
-    {
-        stopList = await GetStopIdsForTripHeadsign("99 Mainline Northbound");
-        isRoute99 = true;
-
-    }
-    if (routeButtonText === "99 - South")
-    {
-        stopList = await GetStopIdsForTripHeadsign("99 Mainline Southbound");
-        isRoute99 = true;
-    }
-
-    route.routeStops.forEach(stop => 
-    {
-        if (isRoute99 && !stopList.includes(stop.stopId))
-        {
-            return;
-        }
-        else
-        {
-            let marker = CreateStopMarker(stop);
-
-            stopObj.stops.push(marker);   
-        }
+async function InitializeMap() {
+    setSize(routeSize);
+    refresh();
+    loadRoutes().catch(() => $('routes').textContent = 'Routes unavailable.');
+    request('alerts').catch(() => null).then(data => {
+        alerts = data;
+        if (active?.alerts) loadDetail();
     });
-
-    displayedStops.push(stopObj);
+    await Promise.all(['Front', 'Rear', 'StandardFront', 'StandardRear'].map(async name => {
+        const response = await fetch(name + '.svg');
+        const svg = new DOMParser().parseFromString(await response.text(), 'image/svg+xml').documentElement;
+        if (svg.tagName !== 'svg') throw new Error(name);
+        artwork[name] = svg;
+    }));
+    renderBuses();
 }
 
-function MapClick()
-{
-    if (infoCardRefresh)
-    {
-        CloseInfoCard();
-    }
-    else
-    {
-        ToggleMapControls();
-    }
-}
-
-function ToggleMapControls()
-{
-    showControls = !showControls;
-    if (showControls)
-    {
-        document.getElementById('sidePanel').classList.remove('hidden');
-        document.getElementById('routeToggleButtonsDiv').classList.remove('hidden');
-        document.getElementById('currentLocationControl').classList.remove('hidden');
-        document.getElementById('mapTypeControl').classList.remove('hidden');
-        document.getElementById('zoomControl').classList.remove('hidden');
-
-        if (!isMobile())
-        {
-            document.getElementById('fullscreenControl').classList.remove('hidden');
-        }
-    }
-    else
-    {
-        document.getElementById('sidePanel').classList.add('hidden');
-        document.getElementById('routeToggleButtonsDiv').classList.add('hidden');
-        document.getElementById('currentLocationControl').classList.add('hidden');
-        document.getElementById('mapTypeControl').classList.add('hidden');
-        document.getElementById('zoomControl').classList.add('hidden');
-        document.getElementById('fullscreenControl').classList.add('hidden');
-    }
-}
-
-function CompareRoutes(routeA, routeB)
-{
-    let routeA_num = Number(routeA.routeShortName);
-    let routeB_num = Number(routeB.routeShortName);
-    
-    if (routeA_num === 99)
-    {
-        return Number.MIN_SAFE_INTEGER;
-    }
-    else if (routeB_num === 99)
-    {
-        return Number.MAX_SAFE_INTEGER;
-    }
-    else if (routeA_num !== NaN && routeB_num !== NaN)
-    {
-        return routeA_num - routeB_num;
-    }
-    else
-    {
-        return routeA.routeShortName.localeCompare(routeB.routeShortName);
-    }
-}
-
-async function GetStopIdsForTripHeadsign(tripHeadsign)
-{
-    const response = await fetch('stop-ids-for-trip-headsign?' + new URLSearchParams({ tripHeadsign }));
-
-    if (!response.ok)
-    {
-        throw new Error('Failed to fetch stop IDs');
-    }
-
-    return await response.json();
-}
-
-function CreateStopMarker(stop)
-{
-    let marker = L.marker({ lat: stop.stopLat, lng: stop.stopLon },
-    {
-        stopId: stop.stopId,
-        icon: L.icon({ iconUrl: 'marker.png', iconSize: stopIconSize, iconAnchor: [stopIconSize[0] / 2, stopIconSize[1]] })
-    }).addTo(map);
-
-    marker.on('click', async () => await ShowInfoCard(stop.stopName, () => CreateStopArrivals(stop.stopId), marker));
-
-    return marker;
-}
-
-function CreateInfoCard()
-{
-    let infoCardDiv = document.createElement('div');
-    infoCardDiv.id = 'infoCard';
-    infoCardDiv.classList.add(CSS_CLASS_ROUNDCORNERS, CSS_CLASS_INFO_CARD, 'hidden');
-
-    let headerDiv = document.createElement('div');
-    headerDiv.classList.add(CSS_CLASS_INFO_CARD_HEADER);
-
-    let titleHeading = document.createElement('h1');
-    titleHeading.id = 'infoCardTitle';
-    titleHeading.classList.add(CSS_CLASS_INFO_CARD_TITLE);
-
-    let closeButton = document.createElement('button');
-    closeButton.id = 'infoCardCloseButton';
-    closeButton.title = 'Close';
-    closeButton.textContent = '\u00D7';
-    closeButton.classList.add(CSS_CLASS_INFO_CARD_CLOSE_BUTTON);
-    closeButton.addEventListener('click', CloseInfoCard);
-
-    headerDiv.append(titleHeading, closeButton);
-
-    let bodyDiv = document.createElement('div');
-    bodyDiv.id = 'infoCardBody';
-
-    infoCardDiv.append(headerDiv, bodyDiv);
-    return infoCardDiv;
-}
-
-// createContent builds the card body. Only the most recently shown item may fill the card, so a slow
-// response for an earlier click can't replace a newer one
-async function ShowInfoCard(title, createContent, stopMarker = null)
-{
-    if (standaloneStopMarker !== stopMarker)
-    {
-        RemoveStandaloneStopMarker();
-    }
-
-    HighlightStopMarker(stopMarker);
-
-    document.getElementById('infoCardTitle').textContent = title;
-    document.getElementById('infoCardBody').textContent = 'Loading...';
-    document.getElementById('infoCard').classList.remove('hidden');
-
-    let refresh = async () =>
-    {
-        let content = await createContent();
-        if (infoCardRefresh === refresh)
-        {
-            document.getElementById('infoCardBody').replaceChildren(content);
-        }
-    };
-
-    infoCardRefresh = refresh;
-    await refresh();
-}
-
-function CloseInfoCard()
-{
-    document.getElementById('infoCard').classList.add('hidden');
-    infoCardRefresh = null;
-    HighlightStopMarker(null);
-    RemoveStandaloneStopMarker();
-}
-
-function RemoveStandaloneStopMarker()
-{
-    if (standaloneStopMarker)
-    {
-        standaloneStopMarker.remove();
-        standaloneStopMarker = null;
-    }
-}
-
-// The selected stop stays on the map until its card closes
-function RemoveStopMarkers(stopMarkers)
-{
-    stopMarkers.forEach(stopMarker =>
-    {
-        if (stopMarker === selectedStopMarker)
-        {
-            standaloneStopMarker = stopMarker;
-        }
-        else
-        {
-            stopMarker.remove();
-        }
-    });
-}
-
-function FindDisplayedStopMarker(stopId)
-{
-    return displayedStops.flatMap(displayedStop => displayedStop.stops).find(marker => marker.options.stopId === stopId);
-}
-
-function HighlightStopMarker(marker)
-{
-    if (selectedStopMarker)
-    {
-        selectedStopMarker.getElement()?.classList.remove(CSS_CLASS_SELECTED_STOP);
-        selectedStopMarker.setZIndexOffset(0);
-    }
-
-    selectedStopMarker = marker;
-
-    if (selectedStopMarker)
-    {
-        selectedStopMarker.getElement()?.classList.add(CSS_CLASS_SELECTED_STOP);
-        selectedStopMarker.setZIndexOffset(1000);
-    }
-}
-
-function AddRouteStopsToSearch(route)
-{
-    route.routeStops.forEach(stop =>
-    {
-        if (!allStops.has(stop.stopId))
-        {
-            allStops.set(stop.stopId, { ...stop, routeShortNames: new Set() });
-        }
-
-        allStops.get(stop.stopId).routeShortNames.add(route.routeShortName);
-    });
-}
-
-function CreateStopSearch()
-{
-    let stopSearchDiv = document.createElement('div');
-    stopSearchDiv.id = 'stopSearch';
-    stopSearchDiv.classList.add(CSS_CLASS_ROUNDCORNERS, CSS_CLASS_STOP_SEARCH);
-
-    let searchInput = document.createElement('input');
-    searchInput.id = 'stopSearchInput';
-    searchInput.type = 'search';
-    searchInput.placeholder = 'Search for a stop';
-    searchInput.autocomplete = 'off';
-    searchInput.classList.add(CSS_CLASS_STOP_SEARCH_INPUT);
-
-    let resultsDiv = document.createElement('div');
-    resultsDiv.id = 'stopSearchResults';
-
-    searchInput.addEventListener('input', () => UpdateStopSearchResults(searchInput.value, resultsDiv));
-    searchInput.addEventListener('keydown', event =>
-    {
-        if (event.key === 'Enter')
-        {
-            resultsDiv.querySelector('button')?.click();
-        }
-        else if (event.key === 'Escape')
-        {
-            ClearStopSearch();
-        }
-    });
-
-    stopSearchDiv.append(searchInput, resultsDiv);
-    return stopSearchDiv;
-}
-
-function UpdateStopSearchResults(query, resultsDiv)
-{
-    resultsDiv.replaceChildren();
-
-    let searchText = query.trim().toLowerCase();
-    if (searchText.length < 2)
-    {
-        return;
-    }
-
-    // An exact stop number comes first, then names starting with the search, then other name matches
-    let getSearchRank = stop => stop.stopId === searchText ? 0 : stop.stopName.toLowerCase().startsWith(searchText) ? 1 : 2;
-
-    let matchingStops = [...allStops.values()]
-        .filter(stop => stop.stopName.toLowerCase().includes(searchText) || stop.stopId === searchText)
-        .sort((stopA, stopB) => getSearchRank(stopA) - getSearchRank(stopB) || stopA.stopName.localeCompare(stopB.stopName))
-        .slice(0, MAX_STOP_SEARCH_RESULTS);
-
-    if (matchingStops.length === 0)
-    {
-        let emptyDiv = document.createElement('div');
-        emptyDiv.classList.add(CSS_CLASS_STOP_SEARCH_EMPTY);
-        emptyDiv.textContent = 'No stops found';
-        resultsDiv.appendChild(emptyDiv);
-        return;
-    }
-
-    matchingStops.forEach(stop =>
-    {
-        let resultButton = document.createElement('button');
-        resultButton.classList.add(CSS_CLASS_STOP_SEARCH_RESULT);
-        resultButton.textContent = stop.stopName;
-
-        let routesSpan = document.createElement('span');
-        routesSpan.classList.add(CSS_CLASS_STOP_SEARCH_RESULT_ROUTES);
-        routesSpan.textContent = 'Stop ' + stop.stopId + ' · Routes ' + [...stop.routeShortNames].join(', ');
-        resultButton.appendChild(routesSpan);
-
-        // Selecting removes this button, which would let the click reach the map and close the new card
-        resultButton.addEventListener('click', async event =>
-        {
-            event.stopPropagation();
-            await SelectSearchedStop(stop);
-        });
-        resultsDiv.appendChild(resultButton);
-    });
-}
-
-function ClearStopSearch()
-{
-    document.getElementById('stopSearchInput').value = '';
-    document.getElementById('stopSearchResults').replaceChildren();
-}
-
-async function SelectSearchedStop(stop)
-{
-    ClearStopSearch();
-    document.getElementById('stopSearchInput').blur();
-
-    RemoveStandaloneStopMarker();
-    map.setView({ lat: stop.stopLat, lng: stop.stopLon }, 17);
-
-    // A stop already shown for a displayed route is reused, so it stays after the card moves on
-    let stopMarker = FindDisplayedStopMarker(stop.stopId);
-    if (!stopMarker)
-    {
-        stopMarker = CreateStopMarker(stop);
-        standaloneStopMarker = stopMarker;
-    }
-
-    await ShowInfoCard(stop.stopName, () => CreateStopArrivals(stop.stopId), stopMarker);
-}
-
-async function CreateStopArrivals(stopId)
-{
-    let arrivalsDiv = document.createElement('div');
-
-    try
-    {
-        let response = await fetch('stop-arrivals?' + new URLSearchParams({ stopId }));
-        if (!response.ok)
-        {
-            throw new Error('Failed to fetch stop arrivals');
-        }
-
-        let arrivals = await response.json();
-
-        if (arrivals.length === 0)
-        {
-            arrivalsDiv.textContent = 'No live arrival times available';
-        }
-
-        arrivals.forEach(arrival => arrivalsDiv.appendChild(CreateArrivalRow(arrival.tripHeadsign || arrival.routeShortName, arrival.arrivalTime, arrival.routeColour)));
-    }
-    catch (error)
-    {
-        arrivalsDiv.textContent = 'Arrival times are unavailable right now';
-    }
-
-    return arrivalsDiv;
-}
-
-async function CreateBusTripInfo(tripId)
-{
-    let tripInfoDiv = document.createElement('div');
-
-    try
-    {
-        let response = await fetch('bus-trip?' + new URLSearchParams({ tripId }));
-        if (!response.ok)
-        {
-            throw new Error('Failed to fetch bus trip');
-        }
-
-        let busTrip = await response.json();
-
-        if (busTrip.delaySeconds !== null)
-        {
-            let delayMinutes = Math.round(busTrip.delaySeconds / 60);
-
-            let statusDiv = document.createElement('div');
-            statusDiv.classList.add(CSS_CLASS_BUS_STATUS);
-            statusDiv.textContent = FormatDelay(delayMinutes);
-
-            if (delayMinutes > 0)
-            {
-                statusDiv.classList.add(CSS_CLASS_BUS_STATUS_LATE);
-            }
-
-            tripInfoDiv.appendChild(statusDiv);
-        }
-
-        if (busTrip.nextStops.length === 0)
-        {
-            tripInfoDiv.append('No live stop times available');
-        }
-        else
-        {
-            let nextStopsHeading = document.createElement('div');
-            nextStopsHeading.classList.add(CSS_CLASS_NEXT_STOPS_HEADING);
-            nextStopsHeading.textContent = 'Next stops';
-            tripInfoDiv.appendChild(nextStopsHeading);
-
-            busTrip.nextStops.forEach(nextStop => tripInfoDiv.appendChild(CreateArrivalRow(nextStop.stopName, nextStop.arrivalTime, null)));
-        }
-    }
-    catch (error)
-    {
-        tripInfoDiv.textContent = 'Upcoming stops are unavailable right now';
-    }
-
-    return tripInfoDiv;
-}
-
-function CreateArrivalRow(label, arrivalTime, routeColour)
-{
-    let row = document.createElement('div');
-    row.classList.add(CSS_CLASS_ARRIVAL_ROW);
-
-    if (routeColour)
-    {
-        row.style.borderLeftColor = '#' + routeColour;
-    }
-
-    let labelSpan = document.createElement('span');
-    labelSpan.textContent = label;
-
-    let timeSpan = document.createElement('span');
-    timeSpan.classList.add(CSS_CLASS_ARRIVAL_TIME);
-    timeSpan.textContent = FormatArrivalTime(arrivalTime);
-
-    row.append(labelSpan, timeSpan);
-    return row;
-}
-
-function FormatArrivalTime(arrivalTime)
-{
-    let minutes = Math.round((arrivalTime * 1000 - Date.now()) / 60000);
-
-    if (minutes <= 0)
-    {
-        return 'Now';
-    }
-
-    if (minutes < 60)
-    {
-        return minutes + ' min';
-    }
-
-    return new Date(arrivalTime * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-}
-
-function FormatDelay(delayMinutes)
-{
-    if (delayMinutes === 0)
-    {
-        return 'On time';
-    }
-
-    return Math.abs(delayMinutes) + (delayMinutes > 0 ? ' min late' : ' min early');
-}
-
-function isMobile()
-{
-    return window.matchMedia("(pointer: coarse)").matches || navigator.maxTouchPoints > 0;
-}
+InitializeMap().catch(() => notify('Could not load bus artwork. Refresh to retry.'));

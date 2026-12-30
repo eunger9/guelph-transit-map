@@ -8,13 +8,16 @@ let trips = [];
 let shapes = [];
 let stops = [];
 let stopTimes = [];
+let serviceSchedule = null;
 
+const VEHICLE_POSITIONS_MAX_AGE_MS = 5000;
 const TRIP_UPDATES_MAX_AGE_MS = 30 * 1000;
 const TRIP_UPDATES_TIMEOUT_MS = 10 * 1000;
 const MAX_STOP_ARRIVALS = 5;
 const MAX_NEXT_STOPS = 5;
 
 let tripUpdates = [];
+let tripFeedTime = null;
 let tripUpdatesFetchedAt = 0;
 let tripUpdatesRequest = null;
 
@@ -44,54 +47,119 @@ let TorontoTimeFormatter = new Intl.DateTimeFormat(
 
 const app = express();
 
+app.get('*', function (req, res, next)
+{
+    res.set('Access-Control-Allow-Origin', '*');
+    next();
+});
+
 app.use(express.static('public'));
 
-console.log(new Date().toLocaleString(), " Guelph Transit Map starting!");
+function FeedErrorStatus(error)
+{
+    return error.name === 'TimeoutError' || error.name === 'AbortError' ? 504 : 502;
+}
+
+async function ReadFeed(url, timeout = TRIP_UPDATES_TIMEOUT_MS)
+{
+    const response = await fetch(url, { signal: AbortSignal.timeout(timeout) });
+    if (!response.ok)
+    {
+        throw new Error('Feed request failed with status ' + response.status);
+    }
+    return Buffer.from(await response.arrayBuffer());
+}
 
 async function UpdateArrays()
 {
-    let response = await fetch('https://drive.google.com/uc?export=download&id=1SsCgQ0agO_EONavJoOuBPMlbcu2VcUs4');
-    if (response.ok)
+    const data = await ReadFeed('https://drive.google.com/uc?export=download&id=1SsCgQ0agO_EONavJoOuBPMlbcu2VcUs4', 30000);
+    const archive = await unzipper.Open.buffer(data);
+    const files = ['routes', 'trips', 'shapes', 'stops', 'stop_times', 'calendar', 'calendar_dates'];
+    const tables = await Promise.all(files.map(async function (name)
     {
-        let responseData = await response.arrayBuffer();
-        let unzippedFileBuffer = await unzipper.Open.buffer(Buffer.from(responseData));
-        
-        let routesFileBuffer = await unzippedFileBuffer.files.find(x => x.path === 'routes.txt').buffer();
-        routes = parse(routesFileBuffer.toString(), { columns: true });
+        const file = archive.files.find(file => file.path === name + '.txt');
+        if (!file && name.startsWith('calendar'))
+        {
+            return [];
+        }
+        return parse(await file.buffer(), { columns: true, bom: true });
+    }));
+    serviceSchedule = BuildSchedule(tables[1], tables[4], tables[5], tables[6]);
+    [routes, trips, shapes, stops, stopTimes] = tables;
+}
 
-        let tripsFileBuffer = await unzippedFileBuffer.files.find(x => x.path === 'trips.txt').buffer();
-        trips = parse(tripsFileBuffer.toString(), { columns: true });
-                
-        let shapesFileBuffer = await unzippedFileBuffer.files.find(x => x.path === 'shapes.txt').buffer();
-        shapes = parse(shapesFileBuffer.toString(), { columns: true });
-
-        let stopsFileBuffer = await unzippedFileBuffer.files.find(x => x.path === 'stops.txt').buffer();
-        stops = parse(stopsFileBuffer.toString(), { columns: true });
-
-        let timesFileBuffer = await unzippedFileBuffer.files.find(x => x.path === 'stop_times.txt').buffer();
-        stopTimes = parse(timesFileBuffer.toString(), { columns: true });
+function BuildSchedule(tripRows, timeRows, calendar, exceptions)
+{
+    const windows = new Map();
+    for (const row of timeRows)
+    {
+        for (const time of [row.arrival_time, row.departure_time])
+        {
+            if (!/^\d{1,2}:[0-5]\d:[0-5]\d$/.test(time?.trim())) continue;
+            const [hours, minutes, seconds] = time.split(':').map(Number);
+            const value = hours * 3600 + minutes * 60 + seconds;
+            const window = windows.get(row.trip_id) ?? { start: value, end: value };
+            window.start = Math.min(value, window.start);
+            window.end = Math.max(value, window.end);
+            windows.set(row.trip_id, window);
+        }
     }
+    const services = new Map();
+    for (const trip of tripRows)
+    {
+        const window = windows.get(trip.trip_id);
+        if (!window) continue;
+        if (!services.has(trip.service_id)) services.set(trip.service_id, []);
+        services.get(trip.service_id).push(window);
+    }
+    return { services, calendar, exceptions };
+}
+
+function ServiceExpected(schedule, now)
+{
+    if (!schedule?.services.size) return null;
+    const { services, calendar, exceptions } = schedule;
+    const local = {};
+    TorontoTimeFormatter.formatToParts(new Date(now * 1000)).forEach(part => local[part.type] = Number(part.value));
+    const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+    let covered = false;
+    let incomplete = false;
+    // Evaluate the previous service day separately: GTFS hours can exceed 24.
+    for (const offset of [0, -1])
+    {
+        const date = new Date(Date.UTC(local.year, local.month - 1, local.day + offset));
+        const key = date.toISOString().slice(0, 10).replaceAll('-', '');
+        const weekday = days[date.getUTCDay()];
+        const active = new Set();
+        for (const row of calendar)
+        {
+            if (key < row.start_date || key > row.end_date) continue;
+            if (offset === 0) covered = true;
+            if (row[weekday] === '1') active.add(row.service_id);
+        }
+        for (const row of exceptions)
+        {
+            if (row.date !== key) continue;
+            if (offset === 0) covered = true;
+            if (row.exception_type === '1') active.add(row.service_id);
+            if (row.exception_type === '2') active.delete(row.service_id);
+        }
+        const elapsed = now - GetServiceDayStart(key);
+        for (const service of active)
+        {
+            const windows = services.get(service);
+            if (!windows && offset === 0) incomplete = true;
+            if (windows?.some(window => window.start <= elapsed && elapsed <= window.end)) return true;
+        }
+    }
+    return covered && !incomplete ? false : null;
 }
 
 function ConvertUnixTimestampToString(timestampSeconds)
 {
     let dateObj = new Date(timestampSeconds * 1000); // Dates use milliseconds in constructor
 
-    return DateFormatter.format(dateObj);
-}
-
-async function GetRouteData(routeId)
-{
-    let route = routes.find(x => x.route_id === routeId);
-
-    if (!route)
-    {
-        await UpdateArrays();
-    }
-
-    route = routes.find(x => x.route_id === routeId);
-
-    return { routeName: route?.route_short_name ?? '?', routeColour: route?.route_color ?? '000000' };
+    return Number.isFinite(dateObj.getTime()) ? DateFormatter.format(dateObj) : null;
 }
 
 // The predictions feed is large, so it is fetched at most once per TRIP_UPDATES_MAX_AGE_MS and shared between requests
@@ -103,26 +171,32 @@ async function GetTripUpdates()
         await tripUpdatesRequest;
     }
 
-    return tripUpdates;
+    return CurrentPredictions(tripUpdates, tripFeedTime, Date.now() / 1000);
+}
+
+function CurrentPredictions(updates, feedTime, now)
+{
+    const fresh = time => Number.isSafeInteger(time) && time >= Math.floor(now) - 90 && time <= now + 5;
+    if (!fresh(feedTime)) throw new Error('Prediction feed timestamp unavailable or out of date');
+    const current = updates.filter(update => fresh(update.timestamp ?? feedTime));
+    if (updates.length && !current.length) throw new Error('All trip predictions are out of date');
+    return current;
 }
 
 async function FetchTripUpdates()
 {
-    let tripUpdatesResponse = await fetch('https://glphprdtmgtfs.glphtrpcloud.com/tmgtfsrealtimewebservice/tripupdate/tripupdates.pb', { signal: AbortSignal.timeout(TRIP_UPDATES_TIMEOUT_MS) });
-    if (!tripUpdatesResponse.ok)
-    {
-        throw new Error('Trip updates request failed with status ' + tripUpdatesResponse.status);
-    }
-
-    let object = FeedMessage.toObject(FeedMessage.decode(new Uint8Array(await tripUpdatesResponse.arrayBuffer())),
+    const data = await ReadFeed('https://glphprdtmgtfs.glphtrpcloud.com/tmgtfsrealtimewebservice/tripupdate/tripupdates.pb');
+    let object = FeedMessage.toObject(FeedMessage.decode(data),
     {
         enums: String,
         longs: Number
     });
 
+    tripFeedTime = object.header.timestamp;
     tripUpdates = (object.entity ?? [])
+        .filter(entity => !entity.isDeleted)
         .map(entity => entity.tripUpdate)
-        .filter(tripUpdate => tripUpdate?.trip.tripId && tripUpdate.trip.scheduleRelationship !== 'CANCELED');
+        .filter(tripUpdate => tripUpdate?.trip?.tripId && tripUpdate.trip.scheduleRelationship !== 'CANCELED');
     tripUpdatesFetchedAt = Date.now();
 }
 
@@ -166,100 +240,141 @@ function GetDelaySeconds(tripUpdate, upcomingStop)
     return upcomingStop.arrivalTime - (GetServiceDayStart(tripUpdate.trip.startDate) + hours * 3600 + minutes * 60 + seconds);
 }
 
+function GetVehiclePosition(vehicle)
+{
+    const route = routes.find(route => route.route_id === vehicle.trip?.routeId);
+    const tripId = vehicle.trip?.tripId ?? null;
+    const seconds = Number(vehicle.timestamp);
+    return {
+        routeShortName: route?.route_short_name ?? '?',
+        routeColour: route?.route_color ?? '000000',
+        position: vehicle.position,
+        tripHeadsign: trips.find(trip => trip.trip_id === tripId)?.trip_headsign ?? '',
+        tripId,
+        observedAt: Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null,
+        vehicleId: vehicle.vehicle?.id?.trim() || null,
+        vehicleLabel: vehicle.vehicle?.label?.trim() || null
+    };
+}
+
+async function FetchVehiclePositions()
+{
+    const data = await ReadFeed('https://glphprdtmgtfs.glphtrpcloud.com/tmgtfsrealtimewebservice/vehicle/vehiclepositions.pb');
+    const feed = FeedMessage.toObject(FeedMessage.decode(data), { longs: String });
+    return ParseVehicleFeed(feed);
+}
+
+function ParseVehicleFeed(feed)
+{
+    if (!feed.header?.gtfsRealtimeVersion?.trim() || feed.header.incrementality === 1)
+    {
+        throw new Error('Expected a complete GTFS vehicle feed');
+    }
+    const timestamp = Number(feed.header.timestamp);
+    const feedTime = Number.isSafeInteger(timestamp) && timestamp > 0 ? timestamp : null;
+    const unique = new Map();
+    let invalidCount = 0;
+    for (const entity of feed.entity ?? [])
+    {
+        if (entity.isDeleted) continue;
+        const { latitude, longitude } = entity.vehicle?.position ?? {};
+        // Allow detours well beyond Guelph while rejecting zeroes and transposed coordinates.
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+            latitude < 43 || latitude > 44 || longitude < -81 || longitude > -79.5)
+        {
+            invalidCount++;
+            continue;
+        }
+        const bus = GetVehiclePosition(entity.vehicle);
+        const key = bus.vehicleId ? 'vehicle:' + bus.vehicleId : 'entity:' + entity.id;
+        const previous = unique.get(key);
+        if (!previous || (bus.observedAt ?? 0) > (previous.observedAt ?? 0)) unique.set(key, bus);
+    }
+    if (invalidCount && !unique.size) throw new Error('No valid vehicle positions in nonempty feed');
+    return { positions: [...unique.values()], feedTime, invalidCount };
+}
+
+function CreateVehicleCache(load, now = () => performance.now())
+{
+    let request;
+    let pending = false;
+    let expiresAt = 0;
+    return function GetVehiclePositions()
+    {
+        const startedAt = now();
+        // Share even a rejected promise until expiry, and never overlap slow polls.
+        if (!pending && (!request || startedAt >= expiresAt))
+        {
+            expiresAt = startedAt + VEHICLE_POSITIONS_MAX_AGE_MS;
+            pending = true;
+            request = load().finally(() => pending = false);
+        }
+        return request;
+    };
+}
+
+const GetVehiclePositions = CreateVehicleCache(FetchVehiclePositions);
+
 app.get('/bus-positions', async function (req, res)
 {
-    let vehiclePositionsResponse = await fetch('https://glphprdtmgtfs.glphtrpcloud.com/tmgtfsrealtimewebservice/vehicle/vehiclepositions.pb');
-    if (vehiclePositionsResponse.ok)
+    res.set('Cache-Control', 'no-store');
+    try
     {
-        let object = FeedMessage.toObject(FeedMessage.decode(new Uint8Array(await vehiclePositionsResponse.arrayBuffer())));
-        
-        let vehicles = [];
-                
-        for (let entityIndex in object.entity)
-        {            
-            let vehicle = object.entity[entityIndex].vehicle;
-            
-            const routeData = await GetRouteData(vehicle.trip.routeId);
-            const tripHeadsign = trips.find(x => x.trip_id === vehicle.trip.tripId)?.trip_headsign ?? '';
-
-
-            vehicles.push(
-            {
-                routeShortName: routeData.routeName,
-                routeColour: routeData.routeColour,
-                position: vehicle.position,
-                tripHeadsign: tripHeadsign,
-                tripId: vehicle.trip.tripId
-            });
-        }
-
-        res.json(vehicles);
+        const result = await GetVehiclePositions();
+        if (req.query.health !== '1') return res.json(result.positions);
+        const serverTime = Math.floor(Date.now() / 1000);
+        res.json({ ...result, serverTime, serviceExpected: ServiceExpected(serviceSchedule, serverTime) });
+    }
+    catch (error)
+    {
+        res.status(FeedErrorStatus(error)).json([]);
     }
 });
 
+function ParseAlerts(entities)
+{
+    const alerts = [];
+    for (const { isDeleted, alert } of entities)
+    {
+        if (isDeleted || !alert) continue;
+        const description = [alert.ttsDescriptionText, alert.descriptionText, alert.headerText]
+            .flatMap(value => value?.translation ?? [])
+            .map(entry => entry.text?.trim())
+            .find(text => text && text !== '.');
+        if (!description) continue;
+        const period = alert.activePeriod?.[0];
+        alerts.push({
+            activePeriod: {
+                start: ConvertUnixTimestampToString(period?.start),
+                end: ConvertUnixTimestampToString(period?.end)
+            },
+            routeAndStopInfo: (alert.informedEntity ?? []).map(pair => ({
+                routeShortName: routes.find(route => route.route_id === pair.routeId)?.route_short_name ?? 'Unknown',
+                stopName: stops.find(stop => stop.stop_id === pair.stopId)?.stop_name ?? 'Unknown'
+            })),
+            alertType: String(alert.effect || 'SERVICE ALERT').replaceAll('_', ' '),
+            descriptionText: description.replace(/[\n\r]+/g, ' ')
+        });
+    }
+    return alerts;
+}
+
 app.get('/alerts', async function (req, res)
 {
-    let alertsResponse = await fetch('https://glphprdtmgtfs.glphtrpcloud.com/tmgtfsrealtimewebservice/alert/alerts.pb');
-    if (alertsResponse.ok)
+    try
     {
-        let object = FeedMessage.toObject(FeedMessage.decode(new Uint8Array(await alertsResponse.arrayBuffer())), 
+        const data = await ReadFeed('https://glphprdtmgtfs.glphtrpcloud.com/tmgtfsrealtimewebservice/alert/alerts.pb');
+        let object = FeedMessage.toObject(FeedMessage.decode(data),
         {
             enums: String,
             longs: Number
         });
 
-        let alerts = [];
-        try
-        {
-            for (let entityIndex in object.entity)
-            {
-                let routeAndStopInfo = [];
-
-                if(object.entity[entityIndex].alert.informedEntity === undefined)
-                {
-                    continue;
-                }
-
-                object.entity[entityIndex].alert.informedEntity.forEach(idPair =>
-                {
-
-                    const route = routes.find(route => route.route_id === idPair.routeId);
-                      
-                    const routeShortName = route?.route_short_name ?? 'Unknown';
-
-                    routeAndStopInfo.push(
-                    {
-                        routeShortName: routeShortName,
-                        stopName: stops.find(stop => stop.stop_id === idPair.stopId)?.stop_name ?? 'Unknown'
-                    });
-                });
-                
-                let descriptionText = object.entity[entityIndex].alert.ttsDescriptionText.translation[0].text
-    
-                if(descriptionText === '.')
-                {
-                    descriptionText = object.entity[entityIndex].alert.descriptionText.translation[0].text.replace(/[\n\r]/g, ' ');
-                }
-    
-                alerts.push(
-                {
-                    activePeriod:
-                    {
-                        start: ConvertUnixTimestampToString(object.entity[entityIndex].alert.activePeriod[0].start),
-                        end: ConvertUnixTimestampToString(object.entity[entityIndex].alert.activePeriod[0].end)
-                    },
-                    routeAndStopInfo: routeAndStopInfo,
-                    alertType: object.entity[entityIndex].alert.effect.replace('_', ' '),
-                    descriptionText: descriptionText
-                });
-            }
-        }
-        catch (error)
-        {
-            console.error("An error occurred when parsing the alerts:\n", error.stack);
-        }
-
-        res.json(alerts);
+        res.json(ParseAlerts(object.entity ?? []));
+    }
+    catch (error)
+    {
+        res.status(FeedErrorStatus(error)).json([]);
     }
 });
 
@@ -295,7 +410,7 @@ app.get('/stop-arrivals', async function (req, res)
     catch (error)
     {
         console.error('An error occurred when getting stop arrivals:\n', error.stack);
-        res.status(502).json([]);
+        res.status(FeedErrorStatus(error)).json([]);
     }
 });
 
@@ -319,7 +434,7 @@ app.get('/bus-trip', async function (req, res)
     catch (error)
     {
         console.error('An error occurred when getting the bus trip:\n', error.stack);
-        res.status(502).json({ delaySeconds: null, nextStops: [] });
+        res.status(FeedErrorStatus(error)).json({ delaySeconds: null, nextStops: [] });
     }
 });
 
@@ -340,22 +455,23 @@ app.get('/shape-coords-for-route-id', function (req, res)
     {
         trips.filter(trip => trip.route_id === req.query.routeId).forEach(trip => shapeIds.add(trip.shape_id));
     }
-    
+
     shapeIds.forEach(shapeId =>
     {
         let shapeCoords = [];
         shapes.filter(shape => shape.shape_id === shapeId).forEach(shape => shapeCoords.push({ lat: Number(shape.shape_pt_lat), lng: Number(shape.shape_pt_lon) }));
         result.push(shapeCoords);
     });
-    
+
     res.json(result);
 });
 
 app.get('/route-data', function (req, res)
 {
+    if (!routes.length) return res.set('Cache-Control', 'no-store').status(503).json([]);
     let result = [];
     let tripIdStopIds = {};
-    
+
     stopTimes.forEach(stopTime =>
     {
         let key = stopTime.trip_id;
@@ -379,7 +495,7 @@ app.get('/route-data', function (req, res)
             .forEach(trip =>
                 tripIdStopIds[trip.trip_id].stopIds.forEach(stopId => routeStopIds.add(stopId))
             );
-        
+
         let routeStops = [];
         routeStopIds.forEach(stopId =>
         {
@@ -389,7 +505,7 @@ app.get('/route-data', function (req, res)
 
         result.push({ routeId: route.route_id, routeShortName: route.route_short_name, routeLongName: route.route_long_name, routeColor: route.route_color, routeStops: routeStops });
     });
-    
+
     res.json(result);
 });
 
@@ -399,7 +515,7 @@ app.get('/stop-ids-for-trip-headsign', function (req, res)
     let tripHeadsign = req.query.tripHeadsign;
 
     let tripIdStopIds = {};
-    
+
     stopTimes.forEach(stopTime =>
     {
         let key = stopTime.trip_id;
@@ -423,12 +539,23 @@ app.get('/stop-ids-for-trip-headsign', function (req, res)
     res.json(result);
 });
 
-app.listen(8081, async function()
+async function RefreshSchedule()
 {
-    await UpdateArrays();
-});
+    try
+    {
+        await UpdateArrays();
+        setTimeout(RefreshSchedule, 1000 * 60 * 60 * 24);
+    }
+    catch (error)
+    {
+        console.error('Schedule unavailable, retrying in one minute:', error.message);
+        setTimeout(RefreshSchedule, 60000);
+    }
+}
 
-setInterval(async function()
+if (require.main === module)
 {
-    await UpdateArrays();
-}, 1000 * 60 * 60 * 24);
+    RefreshSchedule().then(() => app.listen(8081));
+}
+
+module.exports = { app, GetVehiclePosition, CreateVehicleCache, BuildSchedule, ServiceExpected, ParseVehicleFeed, CurrentPredictions, ParseAlerts };

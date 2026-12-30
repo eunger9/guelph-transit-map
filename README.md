@@ -1,29 +1,52 @@
-# Guelph Transit Map
+# Guelph Transit Map (Optimized)
 
-A simple web app to view bus locations, routes, and stops for the Guelph Transit Commission. Available for use at [guelph-transit-map.ca](https://guelph-transit-map.ca)
+A simple web app to view real-time bus locations, routes, and stops for Guelph Transit.
 
 ## Description
 
-I was tired of standing at a bus stop and wondering where my bus was, as buses in Guelph are often running late. I discovered that Guelph provides access to real time GTFS (General Transit Feed Specification) data through their [open data portal](https://explore.guelph.ca/search?tags=transportation). Knowing this, and with an interest in doing fun things with publicly available data, I set out to display the locations of all the buses on a simple map. I later added the ability to view a bus' route outline. My friend [Michael](https://github.com/mrusse) took an interest and made several great improvements to the app including displaying all the UI controls on the map element itself, the ability to view multiple routes at once, and the ability to view a route's stops.
+This is a fork of the original [Guelph Transit Map](https://github.com/BenFort/guelph-transit-map), developed by [Ben Fortin](https://github.com/BenFort) and [Michael](https://github.com/mrusse).
+
+I use the original map regularly and wanted to make a few changes to improve the experience, particularly on mobile devices. I will make updates occasionally to improve the user experience. 
+
+Some of the changes include:
+
+- A redesigned, mobile-friendly interface
+- Custom bus icons that reflect Guelph Transit's electric and diesel fleets
+- New directional bus icons and more prominent route numbers
+- Bus fleet numbers and additional trip information
+- Real-time data freshness indicators and error detection
+- Performance improvements and data caching
+
+The app uses publicly available GTFS and GTFS Realtime data from the [City of Guelph's Open Data Portal](https://explore.guelph.ca/search?tags=transportation).
+
+The original version is available at [guelph-transit-map.ca](https://guelph-transit-map.ca).
 
 ## Getting Started
 
 ### Dependencies
 
-* Node.JS
-* NPM
-* A web browser
+- Node.js
+- npm
+- A web browser
 
 ### Installing
 
-* Clone the repository
-* Run `npm install`
+- Clone the repository
+- Run `npm install`
 
 ### Executing program
 
-* Run `npm start`
+- Run `npm start`
 
-## Authors
+## Original Authors
 
-* [Ben Fortin](https://github.com/BenFort)
-* [Michael](https://github.com/mrusse)
+- [Ben Fortin](https://github.com/BenFort)
+- [Michael](https://github.com/mrusse)
+
+## Fork Maintainer
+
+- [Eric Unger](https://www.northdesigns.ca/?utm_source=gtmap)
+
+## Disclaimer
+
+This is an independent project and is not affiliated with or endorsed by Guelph Transit or the City of Guelph.
